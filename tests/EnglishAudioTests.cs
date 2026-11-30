@@ -51,7 +51,8 @@ internal static class EnglishAudioTests
                     throw new Exception("The English speech track does not follow the supplied subtitle timing.");
             }
             CheckNarrationStyles(worker, style, tools, directory);
-            Console.WriteLine("Real MP4/MKV English speech, three narration styles, clean subtitles, revisions and timing checks passed.");
+            CheckCharacterVoices(assembly, worker, style, tools, directory);
+            Console.WriteLine("English speech, narration styles, cast voices, subtitles, revisions and timing checks passed.");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine(ex.GetBaseException()); return 1; }
@@ -122,6 +123,61 @@ internal static class EnglishAudioTests
         for (int i = (int)(start * 16000) * 2; i < (int)(end * 16000) * 2; i += 2)
             peak = Math.Max(peak, Math.Abs((int)BitConverter.ToInt16(pcm, i)));
         return peak;
+    }
+
+    private static void CheckCharacterVoices(Assembly assembly, MethodInfo worker, Type style, string tools, string directory)
+    {
+        var estimate = assembly.GetType("CustomYouTubeDownloader.CharacterVoices", true)
+            .GetMethod("Estimate", BindingFlags.Static | BindingFlags.NonPublic);
+        foreach (int pitch in new[] { 110, 163, 231 })
+        {
+            var signal = new MemoryStream();
+            using (var data = new BinaryWriter(signal))
+            {
+                for (int frame = 0; frame < 8000; frame++)
+                    data.Write((short)(8000 * Math.Sin(2 * Math.PI * pitch * frame / 8000)));
+                signal.Position = 0;
+                using (var audio = new BinaryReader(signal))
+                {
+                    var actual = estimate.Invoke(null, new object[] { audio, 0.0, 1.0 }).ToString();
+                    var expected = pitch == 110 ? "Lower" : pitch == 231 ? "Higher" : "Narrator";
+                    if (actual != expected) throw new Exception("The source pitch test expected " + expected + " and got " + actual + ".");
+                }
+            }
+        }
+
+        string ffmpeg = Path.Combine(tools, "ffmpeg.exe");
+        string probe = Path.Combine(tools, "ffprobe.exe");
+        foreach (string ext in new[] { "mp4", "mkv" })
+        {
+            string basename = "Characters-" + ext;
+            string file = basename + "." + ext;
+            string original = Path.Combine(directory, file);
+            string subs = "1\r\n00:00:00,500 --> 00:00:03,500\r\n[lower voice] Hello there.\r\n\r\n" +
+                "2\r\n00:00:04,500 --> 00:00:07,500\r\n[higher voice] Hello there.\r\n";
+            File.WriteAllText(Path.Combine(directory, "characters.vi.srt"), subs.Replace("Hello there.", "Xin chao."));
+            Run(ffmpeg, "-v error -nostdin -y -f lavfi -i color=size=160x90:rate=10:duration=9 " +
+                "-f lavfi -i sine=frequency=110:duration=9 -i characters.vi.srt -map 0:v -map 1:a -map 2:s " +
+                "-c:v mpeg4 -c:a aac -c:s " + (ext == "mp4" ? "mov_text" : "srt") +
+                " -metadata:s:a:0 language=vie -metadata:s:s:0 language=vie " + file, directory);
+            File.WriteAllText(Path.Combine(directory, basename + ".en.srt"), subs);
+            string output = Dub(worker, style, "Cast", tools, original);
+            if (Dub(worker, style, "Cast", tools, original) != output)
+                throw new Exception("An identical character dub should reuse the earlier output.");
+            string quoted = "\"" + Path.GetFileName(output) + "\"";
+            var tracks = Run(probe, "-v error -show_entries stream=codec_type:stream_tags=language -of compact " + quoted, directory);
+            if (tracks.Split('\n').Count(line => line.StartsWith("stream|codec_type=audio|tag:language=eng", StringComparison.Ordinal)) != 1 ||
+                tracks.Split('\n').Count(line => line.StartsWith("stream|codec_type=subtitle|tag:language=eng", StringComparison.Ordinal)) != 1 ||
+                tracks.Contains("=vie"))
+                throw new Exception("Character dubbing must include a single English audio and subtitle track.");
+            string renderedSubtitles = Run(ffmpeg, "-v error -i " + quoted + " -map 0:s:0 -f srt -", directory);
+            if (renderedSubtitles.Contains("voice]") || !renderedSubtitles.Contains("Hello there."))
+                throw new Exception("Voice assignments leaked into displayed subtitles or removed dialogue.");
+            byte[] audioData = Speech(ffmpeg, Path.GetFileName(output), directory);
+            if (Peak(audioData, 0.5, 3.5) < 500 || Peak(audioData, 4.5, 7.5) < 500 ||
+                audioData.Skip(16000).Take(64000).SequenceEqual(audioData.Skip(9 * 16000).Take(64000)))
+                throw new Exception("The selected character voices weren't separately rendered and timed.");
+        }
     }
 
     private static string Run(string tool, string args, string directory)

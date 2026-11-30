@@ -34,6 +34,7 @@ internal static class TranscriptEditorTests
                 var list = (ListView)editorType.GetField("lines", Instance).GetValue(form);
                 var words = (TextBox)editorType.GetField("words", Instance).GetValue(form);
                 var save = (Button)editorType.GetField("save", Instance).GetValue(form);
+                var voice = (ComboBox)editorType.GetField("cueVoice", Instance).GetValue(form);
                 Require(list.VirtualListSize == 2 && words.Text == "He ordered four." && !save.Enabled, "Initial subtitle selection failed.");
                 words.Text = "He ordered forty.";
                 list.Items[1].Selected = true;
@@ -59,6 +60,18 @@ internal static class TranscriptEditorTests
                     Require((bool)editorType.GetMethod("ChooseSourceLanguage", Instance).Invoke(form, result) &&
                         (string)result[0] == "fr", "Source language choice did not reach translation.");
                 }
+                voice.SelectedIndex = voice.Items.IndexOf("Higher voice");
+                Require(save.Enabled && words.Text.StartsWith("For his sister,"), "Changing voices must preserve the editable words.");
+                save.PerformClick();
+                Require(File.ReadAllText(srt).Contains("\n[higher voice] For his sister,\nMélanie."),
+                    "Saving did not store the speaker override beside the selected cue.");
+                list.Items[0].Selected = true;
+                Application.DoEvents();
+                Require((string)voice.SelectedItem == "Automatic", "Changing one voice must not affect another line.");
+                list.Items[1].Selected = true;
+                Application.DoEvents();
+                Require((string)voice.SelectedItem == "Higher voice" && words.Text.StartsWith("For his sister,"),
+                    "Selecting a saved cue should restore its speaker without showing the directive in its dialogue.");
                 form.Close();
             }
             var modelType = assembly.GetType("CustomYouTubeDownloader.EnglishTranscript", true);

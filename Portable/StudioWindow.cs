@@ -11,7 +11,9 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
+using Avalonia.Interactivity;
 using Avalonia.Layout;
+using Avalonia.LogicalTree;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
@@ -25,7 +27,7 @@ internal sealed partial class StudioWindow : Window
         Ink = Brush.Parse("#18372E"), Muted = Brush.Parse("#526A60"), Paper = Brush.Parse("#F3F5F0"),
         Line = Brush.Parse("#D2DCD3"), Pale = Brush.Parse("#DBEFDF");
     private static readonly string[] Sections = { "Download", "Library", "Discover", "Watchlist", "History" };
-    private static readonly string[] Voices = { "Faithful translation", "Serious storyteller", "Sarcastic storyteller" };
+    private static readonly string[] Voices = { "Faithful translation", "Serious storyteller", "Sarcastic storyteller", "Character voices" };
     private readonly string tools = PlatformTools.ToolsDirectory;
     private readonly AppPreferences preferences;
     private readonly PortableDownloads batch;
@@ -42,10 +44,12 @@ internal sealed partial class StudioWindow : Window
     private readonly TextBox folder = new(), category = new() { Watermark = "Automatic" }, series = new() { Watermark = "Automatic" };
     private readonly ComboBox quality = Selector("Best available", "Up to 2160p", "Up to 1440p", "Up to 1080p", "Up to 720p");
     private readonly ComboBox format = Selector("MKV · best streams", "MP4 · compatible");
-    private readonly ComboBox captions = Selector("None", "Original captions", "English subtitles", "Original + English");
-    private readonly ComboBox limit = Selector("1", "2", "3", "4");
+    private readonly ComboBox captions = Selector("No subtitles", "Original subtitles", "English subtitles", "Original + English subtitles");
+    private readonly ComboBox limit = Selector(Enumerable.Range(1, AppPreferences.MaxParallelDownloads)
+        .Select(count => count.ToString()).ToArray());
     private readonly ComboBox style = Selector(Voices), libraryStyle = Selector(Voices);
-    private readonly CheckBox dub = new() { Content = "Add English audio", VerticalContentAlignment = VerticalAlignment.Center };
+    private readonly ComboBox sourceAudio = Selector("YouTube default", "English + original", "English only", "Chinese only");
+    private readonly CheckBox dub = new() { Content = "Generate synthetic English narration", VerticalContentAlignment = VerticalAlignment.Center };
     private readonly List<Button> taskButtons = new();
     private readonly List<Control> downloadSettings = new();
     private CancellationTokenSource job;
@@ -72,11 +76,30 @@ internal sealed partial class StudioWindow : Window
         using (var image = Artwork("film-reel.jpg")) masthead = new Bitmap(image);
         folder.Text = preferences.Folder; quality.SelectedIndex = preferences.Quality; format.SelectedIndex = preferences.Format;
         captions.SelectedIndex = preferences.Captions; limit.SelectedIndex = preferences.ParallelDownloads - 1;
+        sourceAudio.SelectedIndex = (int)(preferences.PreferChineseAudio ? SourceAudioChoice.ChineseOnly :
+            preferences.EnglishAudioOnly ? SourceAudioChoice.EnglishOnly :
+            preferences.IncludeSourceEnglishAudio ? SourceAudioChoice.EnglishAndOriginal : SourceAudioChoice.Default);
         dub.IsChecked = preferences.EnglishAudio; style.SelectedIndex = libraryStyle.SelectedIndex = (int)preferences.AudioStyle;
         style.IsEnabled = dub.IsChecked == true;
-        dub.IsCheckedChanged += (_, _) => style.IsEnabled = dub.IsChecked == true;
-        style.SelectionChanged += (_, _) => libraryStyle.SelectedIndex = style.SelectedIndex;
+        dub.IsCheckedChanged += (_, _) => {
+            style.IsEnabled = dub.IsChecked == true;
+            UpdateSourceForCast();
+        };
+        style.SelectionChanged += (_, _) => {
+            libraryStyle.SelectedIndex = style.SelectedIndex;
+            UpdateSourceForCast();
+        };
         libraryStyle.SelectionChanged += (_, _) => style.SelectedIndex = libraryStyle.SelectedIndex;
+        sourceAudio.SelectionChanged += (_, _) => {
+            if (SourceAudio == SourceAudioChoice.ChineseOnly)
+            {
+                dub.IsChecked = false;
+                captions.SelectedIndex = (int)CaptionMode.English;
+            }
+            if (SourceAudio == SourceAudioChoice.EnglishOnly)
+                dub.IsChecked = false;
+        };
+        UpdateSourceForCast();
         pages[0] = DownloadPage(); pages[1] = LibraryPage(); pages[2] = DiscoverPage();
         pages[3] = WatchlistPage(); pages[4] = HistoryPage();
         var shell = new Grid { ColumnDefinitions = new ColumnDefinitions("150,*"), RowDefinitions = new RowDefinitions("*") };
@@ -209,6 +232,9 @@ internal sealed partial class StudioWindow : Window
         if (AppPreferences.NormalizeFolder(folder.Text) is string path) preferences.Folder = path;
         preferences.Quality = quality.SelectedIndex; preferences.Format = format.SelectedIndex;
         preferences.Captions = captions.SelectedIndex; preferences.EnglishAudio = dub.IsChecked == true;
+        preferences.IncludeSourceEnglishAudio = SourceAudio == SourceAudioChoice.EnglishAndOriginal || SourceAudio == SourceAudioChoice.EnglishOnly;
+        preferences.EnglishAudioOnly = SourceAudio == SourceAudioChoice.EnglishOnly;
+        preferences.PreferChineseAudio = SourceAudio == SourceAudioChoice.ChineseOnly;
         preferences.AudioStyle = (NarrationStyle)style.SelectedIndex; preferences.ParallelDownloads = limit.SelectedIndex + 1;
         preferences.CountryCode = Countries[country.SelectedIndex];
         preferences.Save();
@@ -248,6 +274,28 @@ internal sealed partial class StudioWindow : Window
                         $"window: {ClientSize}, status bottom: {footer?.Y}.");
                 await Task.Delay(50);
             }
+            if (i == 0)
+            {
+                if (limit.Items.Count != AppPreferences.MaxParallelDownloads ||
+                    limit.SelectedIndex + 1 != AppPreferences.DefaultParallelDownloads)
+                    throw new InvalidOperationException("The download queue has incorrect concurrency options.");
+                var preset = page.GetLogicalDescendants().OfType<Button>().Single(b => Equals(b.Content, "Use English tracks"));
+                var castPreset = page.GetLogicalDescendants().OfType<Button>().Single(b => Equals(b.Content, "Use character voices"));
+                captions.SelectedIndex = (int)CaptionMode.None;
+                sourceAudio.SelectedIndex = (int)SourceAudioChoice.Default;
+                dub.IsChecked = true;
+                preset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                if (captions.SelectedIndex != (int)CaptionMode.English || SourceAudio != SourceAudioChoice.EnglishOnly ||
+                    dub.IsChecked == true || style.IsEnabled)
+                    throw new InvalidOperationException("The English tracks preset did not select the requested audio and subtitles.");
+                castPreset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                if (style.SelectedIndex != (int)NarrationStyle.Cast || libraryStyle.SelectedIndex != style.SelectedIndex ||
+                    SourceAudio != SourceAudioChoice.EnglishAndOriginal || dub.IsChecked != true || !style.IsEnabled)
+                    throw new InvalidOperationException("The character voice preset did not prepare an English-only dub.");
+                sourceAudio.SelectedIndex = (int)SourceAudioChoice.ChineseOnly;
+                if (dub.IsChecked == true || captions.SelectedIndex != (int)CaptionMode.English)
+                    throw new InvalidOperationException("The Chinese audio choice did not select English subtitles.");
+            }
         }
         Navigate(0);
     }
@@ -272,22 +320,39 @@ internal sealed partial class StudioWindow : Window
         AutomationProperties.SetName(urls, "Video or playlist links");
         fields.Children.Add(Card(new StackPanel { Spacing = 8, Children = { urlHeading, urls } }));
 
-        var videoSettings = new StackPanel { Spacing = 10 };
-        videoSettings.Children.Add(Text("Video settings", 17, Ink, true));
-        videoSettings.Children.Add(Pair(Field("Quality", quality), Field("Format", format)));
-        videoSettings.Children.Add(Pair(Field("Subtitles", captions), Field("Simultaneous downloads", limit)));
-        videoSettings.Children.Add(Pair(dub, Field("Audio style", style)));
+        var preset = ActionButton("Use English tracks", () => {
+            dub.IsChecked = false;
+            captions.SelectedIndex = (int)CaptionMode.English;
+            sourceAudio.SelectedIndex = (int)SourceAudioChoice.EnglishOnly;
+            Report("English tracks selected. Start downloads to save YouTube’s English audio and English subtitles when available.");
+        });
+        AutomationProperties.SetHelpText(preset, "Save only the English audio and subtitles when YouTube offers English audio.");
+        var castPreset = ActionButton("Use character voices", () => {
+            captions.SelectedIndex = (int)CaptionMode.English;
+            sourceAudio.SelectedIndex = (int)SourceAudioChoice.EnglishAndOriginal;
+            style.SelectedIndex = (int)NarrationStyle.Cast;
+            dub.IsChecked = true;
+            Report("Start downloads to create an English-only copy with different voices.");
+        });
+        AutomationProperties.SetHelpText(castPreset, "Create an English-only copy with voices matched to the original dialogue.");
+        AutomationProperties.SetHelpText(sourceAudio, "Choose source audio for downloads. English and Chinese options depend on YouTube’s available tracks.");
+        var trackSettings = new StackPanel { Spacing = 8, Children = {
+            Text("Audio & subtitles", 17, Ink, true), Buttons(preset, castPreset), Field("Subtitles", captions),
+            Field("Source audio", sourceAudio), dub, Field("Audio style", style)
+        } };
         var destination = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
         Place(destination, folder, 0, 0);
         var choose = ActionButton("Choose folder", () => _ = ChooseFolderAsync());
         Place(destination, choose, 1, 0);
         AutomationProperties.SetName(folder, "Download folder");
-        var folderCard = Card(new StackPanel { Spacing = 10, Children = {
-            Text("Download folder", 17, Ink, true), destination, Field("Category", category), Field("Series", series)
-        } });
+        var videoSettings = new StackPanel { Spacing = 10, Children = {
+            Text("Video & folders", 17, Ink, true), Pair(Field("Quality", quality), Field("Format", format)),
+            Field("Simultaneous downloads", limit), Field("Download folder", destination), Field("Category", category), Field("Series", series)
+        } };
+        var folderCard = Card(videoSettings);
         var settings = new Grid { ColumnSpacing = 12, RowSpacing = 12, ColumnDefinitions = new ColumnDefinitions("*,*"),
             RowDefinitions = new RowDefinitions("Auto") };
-        Place(settings, Card(videoSettings), 0, 0); Place(settings, folderCard, 1, 0);
+        Place(settings, Card(trackSettings), 0, 0); Place(settings, folderCard, 1, 0);
         settings.SizeChanged += (_, e) => {
             bool stack = e.NewSize.Width < 720;
             if (stack == (settings.ColumnDefinitions.Count == 1)) return;
@@ -296,7 +361,7 @@ internal sealed partial class StudioWindow : Window
             Grid.SetColumn(folderCard, stack ? 0 : 1); Grid.SetRow(folderCard, stack ? 1 : 0);
         };
         fields.Children.Add(settings);
-        downloadSettings.AddRange(new Control[] { urls, paste, videoSettings, destination, category, series });
+        downloadSettings.AddRange(new Control[] { urls, paste, trackSettings, videoSettings });
         var scroll = new ScrollViewer { Content = fields, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(18, 16, 18, 4) };
         var start = TaskButton("Start downloads", (token, updates) => {
@@ -308,6 +373,15 @@ internal sealed partial class StudioWindow : Window
         Place(layout, scroll, 0, 0);
         Place(layout, new Border { Padding = new Thickness(18, 9), Child = start, HorizontalAlignment = HorizontalAlignment.Right }, 0, 1);
         return layout;
+    }
+
+    private SourceAudioChoice SourceAudio => (SourceAudioChoice)sourceAudio.SelectedIndex;
+
+    private void UpdateSourceForCast()
+    {
+        if (dub.IsChecked == true && style.SelectedIndex == (int)NarrationStyle.Cast &&
+            (SourceAudio == SourceAudioChoice.EnglishOnly || SourceAudio == SourceAudioChoice.ChineseOnly))
+            sourceAudio.SelectedIndex = (int)SourceAudioChoice.EnglishAndOriginal;
     }
 
     private async Task ChooseFolderAsync()

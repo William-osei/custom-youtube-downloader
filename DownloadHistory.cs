@@ -36,6 +36,10 @@ namespace CustomYouTubeDownloader
         public bool CompatibleMp4 { get; set; }
         public CaptionMode Captions { get; set; }
         public bool EnglishAudio { get; set; }
+        public bool IncludeSourceEnglishAudio { get; set; }
+        public bool EnglishAudioOnly { get; set; }
+        public bool PreferChineseAudio { get; set; }
+        public string SourceAudioNote { get; set; }
         public NarrationStyle AudioStyle { get; set; }
         public int PlaylistPosition { get; set; }
     }
@@ -75,6 +79,13 @@ namespace CustomYouTubeDownloader
                 items.Insert(0, normalized);
                 Write(RetainRecent(items));
             }
+        }
+
+        public string SourceUrlForFile(string path)
+        {
+            string fullPath = Path.GetFullPath(path);
+            var match = Load().FirstOrDefault(item => item.FilePath != null && MatchesPath(item.FilePath, fullPath));
+            return match == null ? null : match.Url;
         }
 
         public void RecoverInterrupted()
@@ -211,6 +222,8 @@ namespace CustomYouTubeDownloader
                     DateTime.SpecifyKind(entry.StartedUtc, DateTimeKind.Utc) : entry.StartedUtc.ToUniversalTime(),
                 State = entry.State, MaxHeight = entry.MaxHeight, CompatibleMp4 = entry.CompatibleMp4,
                 Captions = entry.Captions, EnglishAudio = entry.EnglishAudio,
+                IncludeSourceEnglishAudio = entry.IncludeSourceEnglishAudio, SourceAudioNote = ShortText(entry.SourceAudioNote, 220),
+                EnglishAudioOnly = entry.EnglishAudioOnly, PreferChineseAudio = entry.PreferChineseAudio,
                 AudioStyle = Enum.IsDefined(typeof(NarrationStyle), entry.AudioStyle) ? entry.AudioStyle : NarrationStyle.Faithful,
                 PlaylistPosition = entry.PlaylistPosition
             };

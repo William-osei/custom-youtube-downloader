@@ -144,7 +144,9 @@ def package(args):
             sign_bundle(folder, args.rcodesign)
             check_macos_bundle(binaries / EXE)
         guide_dir = stage if mac else folder
-        scripts = ["setup-translation.sh"] if mac else ["install-menu.sh", "setup-translation.sh"]
+        scripts = ["setup-translation.sh", "setup-voices.py", "character-voices.py"]
+        if not mac:
+            scripts.append("install-menu.sh")
         for name in scripts:
             # A Windows checkout may have CRLF even though the package runs under /bin/sh.
             script = guide_dir / name

@@ -17,13 +17,13 @@ using System.Web.Script.Serialization;
 
 namespace CustomYouTubeDownloader
 {
-    internal enum NarrationStyle { Faithful, Serious, Sarcastic }
+    internal enum NarrationStyle { Faithful, Serious, Sarcastic, Cast }
 
     internal static class EnglishDubWorker
     {
         internal const string Suffix = " [English dub]";
         private static readonly Regex DubEnding = new Regex(
-            @" \[(?:(?:Serious|Sarcastic) English dub|English dub)\](?: \((?:[2-9]|[1-9][0-9]+)\))?$",
+            @" \[(?:(?:Serious|Sarcastic|Character) English dub|English dub)\](?: \((?:[2-9]|[1-9][0-9]+)\))?$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private const int SampleRate = 22050;
         private static readonly byte[] Silence = new byte[32768];
@@ -49,6 +49,7 @@ namespace CustomYouTubeDownloader
                 case NarrationStyle.Faithful: return Suffix;
                 case NarrationStyle.Serious: return " [Serious English dub]";
                 case NarrationStyle.Sarcastic: return " [Sarcastic English dub]";
+                case NarrationStyle.Cast: return " [Character English dub]";
                 default: throw new ArgumentOutOfRangeException("style");
             }
         }
@@ -91,9 +92,12 @@ namespace CustomYouTubeDownloader
                 var source = Probe(tools, video, token);
                 if (source.Count("video") == 0 || source.Count("audio") == 0 || source.Duration <= 0)
                     throw new InvalidDataException("The original file needs a video track, an audio track and a known duration.");
-                string signature = "CYD English dub v2 " + style + " " + Digest(input, token) + " " + Digest(transcript, token);
+                bool cast = style == NarrationStyle.Cast;
+                var engine = cast ? CharacterVoiceEngine.ReadSettings(tools) : null;
+                string styleKey = cast ? "Cast-" + (engine == null ? "system" : engine.version) : style.ToString();
+                string signature = "CYD English dub v2 " + styleKey + " " + Digest(input, token) + " " + Digest(transcript, token);
                 bool existing;
-                string target = FindOutput(tools, dubStem, ext, source, signature, token, out existing);
+                string target = FindOutput(tools, dubStem, ext, source, signature, cast, token, out existing);
                 if (existing) return target;
 
                 var cues = ReadCues(captions, source.Duration, token);
@@ -104,27 +108,40 @@ namespace CustomYouTubeDownloader
                 try
                 {
                     string pcm = Path.Combine(stage, "voice.pcm");
-                    SpeakTimeline(tools, stage, pcm, cues, source.Duration, style, progress, token);
-                    Report(progress, "Adding the English voice and preserving the original audio…", null);
+                    string muxCaptions = captions;
+                    if (cast)
+                    {
+                        Report(progress, "Matching English voices to the source dialogue…", null);
+                        MatchCharacterVoices(tools, video, stage, cues, progress, token);
+                        muxCaptions = Path.Combine(stage, "captions.srt");
+                        File.WriteAllText(muxCaptions, CharacterVoices.StripDirectives(File.ReadAllText(captions)));
+                    }
+                    SpeakTimeline(tools, stage, pcm, cues, source.Duration, style, engine, progress, token);
+                    Report(progress, cast ? "Saving English audio and English subtitles…" :
+                        "Adding the English voice and preserving the original audio…", null);
                     var args = new List<string> {
                         "-nostdin", "-hide_banner", "-loglevel", "error", "-n", "-i", video,
-                        "-f", "s16le", "-ar", SampleRate.ToString(CultureInfo.InvariantCulture), "-ac", "1", "-i", pcm, "-i", captions,
-                        "-map", "0:v", "-map", "1:a:0", "-map", "0:a", "-map", "0:s?", "-map", "2:s:0",
+                        "-f", "s16le", "-ar", SampleRate.ToString(CultureInfo.InvariantCulture), "-ac", "1", "-i", pcm, "-i", muxCaptions,
+                        "-map", "0:v", "-map", "1:a:0"
+                    };
+                    if (!cast) args.AddRange(new[] { "-map", "0:a", "-map", "0:s?" });
+                    args.AddRange(new[] {
+                        "-map", "2:s:0",
                         "-map_metadata", "0", "-map_chapters", "0", "-c", "copy", "-c:a:0", "aac", "-b:a:0", "96k",
                         "-metadata", "comment=" + signature, "-metadata:s:a:0", "language=eng",
                         "-metadata:s:a:0", "title=English - " + style, "-metadata:s:a:0", "handler_name=English - " + style,
                         "-disposition:a:0", "default+dub"
-                    };
-                    if (ext == ".mkv") args.AddRange(new[] { "-map", "0:t?" });
-                    if (source.Count("audio") == 1)
+                    });
+                    if (ext == ".mkv" && !cast) args.AddRange(new[] { "-map", "0:t?" });
+                    if (!cast && source.Count("audio") == 1)
                         args.AddRange(new[] { "-metadata:s:a:1", "title=Original audio", "-metadata:s:a:1", "handler_name=Original audio" });
-                    for (int i = 1; i <= source.Count("audio"); i++)
-                        args.AddRange(new[] { "-disposition:a:" + i, "-default" });
-                    string sub = "s:" + source.Count("subtitle");
+                    if (!cast)
+                        for (int i = 1; i <= source.Count("audio"); i++) args.AddRange(new[] { "-disposition:a:" + i, "-default" });
+                    string sub = "s:" + (cast ? 0 : source.Count("subtitle"));
                     args.AddRange(new[] { "-c:" + sub, ext == ".mp4" ? "mov_text" : "srt", "-metadata:s:" + sub,
                         "language=eng", "-disposition:" + sub, "0", "-f", ext == ".mp4" ? "mp4" : "matroska", pending });
                     var result = CaptionWorker.RunProcess(PlatformTools.Find(tools, "ffmpeg"), args, stage, token, null);
-                    if (result.ExitCode != 0 || !IsMatchingDub(Probe(tools, pending, token), source, signature))
+                    if (result.ExitCode != 0 || !IsMatchingDub(Probe(tools, pending, token), source, signature, cast))
                         throw new InvalidOperationException("The English video could not be verified. Check available disk space and retry.");
                     token.ThrowIfCancellationRequested();
                     for (;;)
@@ -133,7 +150,7 @@ namespace CustomYouTubeDownloader
                         catch (IOException)
                         {
                             if (!File.Exists(target)) throw;
-                            target = FindOutput(tools, dubStem, ext, source, signature, token, out existing);
+                            target = FindOutput(tools, dubStem, ext, source, signature, cast, token, out existing);
                             if (existing) break;
                         }
                     }
@@ -142,7 +159,7 @@ namespace CustomYouTubeDownloader
                 finally
                 {
                     TryDelete(pending);
-                    foreach (string name in new[] { "voice.pcm", "fast-input.pcm", "fast-output.pcm" })
+                    foreach (string name in new[] { "voice.pcm", "fast-input.pcm", "fast-output.pcm", "character-source.pcm", "captions.srt" })
                         TryDelete(Path.Combine(stage, name));
                     try { Directory.Delete(stage); } catch (IOException) { } catch (UnauthorizedAccessException) { }
                 }
@@ -151,7 +168,7 @@ namespace CustomYouTubeDownloader
 
         // Match a previous render by input, transcript and style. Keep earlier revisions, user files,
         // and pre-1.3 dubs playable even when a corrected transcript needs the same display name.
-        private static string FindOutput(string tools, string stem, string ext, MediaInfo source, string signature,
+        private static string FindOutput(string tools, string stem, string ext, MediaInfo source, string signature, bool cast,
             CancellationToken token, out bool existing)
         {
             var occupied = new HashSet<int>();
@@ -172,7 +189,7 @@ namespace CustomYouTubeDownloader
                 if ((File.GetAttributes(candidate) & FileAttributes.ReparsePoint) != 0) continue;
                 try
                 {
-                    if (IsMatchingDub(Probe(tools, candidate, token), source, signature))
+                    if (IsMatchingDub(Probe(tools, candidate, token), source, signature, cast))
                     {
                         existing = true;
                         return candidate;
@@ -235,12 +252,14 @@ namespace CustomYouTubeDownloader
             return tags == null ? null : tags.FirstOrDefault(t => key.Equals(t.Key, StringComparison.OrdinalIgnoreCase)).Value;
         }
 
-        private static bool IsMatchingDub(MediaInfo dub, MediaInfo original, string signature)
+        private static bool IsMatchingDub(MediaInfo dub, MediaInfo original, string signature, bool cast)
         {
             var audio = dub.streams.Where(s => s.codec_type == "audio").ToArray();
+            var subtitles = dub.streams.Where(s => s.codec_type == "subtitle").ToArray();
             return Tag(dub.format.tags, "comment") == signature && Math.Abs(dub.Duration - original.Duration) < 0.3 &&
-                dub.Count("video") == original.Count("video") && dub.Count("subtitle") == original.Count("subtitle") + 1 &&
-                audio.Length == original.Count("audio") + 1 && Tag(audio[0].tags, "language") == "eng" &&
+                dub.Count("video") == original.Count("video") && subtitles.Length == (cast ? 1 : original.Count("subtitle") + 1) &&
+                (!cast || Tag(subtitles[0].tags, "language") == "eng") &&
+                audio.Length == (cast ? 1 : original.Count("audio") + 1) && Tag(audio[0].tags, "language") == "eng" &&
                 audio[0].disposition["default"] == 1 && audio.Skip(1).All(s => s.disposition["default"] == 0);
         }
 
@@ -266,6 +285,7 @@ namespace CustomYouTubeDownloader
             internal long End;
             internal string Text;
             internal string[] Lines;
+            internal CharacterVoice Voice;
         }
 
         private static List<Cue> ReadCues(string path, double duration, CancellationToken token)
@@ -280,6 +300,9 @@ namespace CustomYouTubeDownloader
                 if (n < 0) throw new InvalidDataException("An English subtitle is missing its timing line.");
                 var time = Timing.Match(lines[n].Trim());
                 if (!time.Success) throw new InvalidDataException("The English subtitle timing could not be read.");
+                string firstLine = n + 1 < lines.Length ? lines[n + 1] : "";
+                var explicitVoice = CharacterVoices.ReadDirective(ref firstLine);
+                if (n + 1 < lines.Length) lines[n + 1] = firstLine;
                 string[] dialogue = lines.Skip(n + 1).Select(line =>
                     Whitespace.Replace(SoundCue.Replace(Markup.Replace(WebUtility.HtmlDecode(line), " "), " ")
                         .Replace("[", "").Replace("]", ""), " ").Trim())
@@ -287,7 +310,7 @@ namespace CustomYouTubeDownloader
                 string text = string.Join(" ", dialogue);
                 if (text.Length == 0 || !text.Any(char.IsLetterOrDigit)) continue;
                 var cue = new Cue { Start = SampleAt(time.Groups["start"].Value),
-                    End = Math.Min(end, SampleAt(time.Groups["end"].Value)), Text = text, Lines = dialogue };
+                    End = Math.Min(end, SampleAt(time.Groups["end"].Value)), Text = text, Lines = dialogue, Voice = explicitVoice };
                 if (cue.Start >= cue.End)
                     throw new InvalidDataException("An English subtitle falls outside the video or has an empty time range.");
                 cues.Add(cue);
@@ -301,7 +324,7 @@ namespace CustomYouTubeDownloader
             foreach (var cue in cues.OrderBy(c => c.Start))
             {
                 var previous = merged.LastOrDefault();
-                if (previous != null && cue.Start <= lastEnd + SampleRate / 20 &&
+                if (previous != null && previous.Voice == cue.Voice && cue.Start <= lastEnd + SampleRate / 20 &&
                     (lastDisplayed.Length > 1 || cue.Lines.Length > 1))
                 {
                     // In two-line rolling subtitles the bottom line becomes the top line of the next cue.
@@ -320,14 +343,15 @@ namespace CustomYouTubeDownloader
                 }
                 if (previous != null && cue.Start <= previous.End)
                 {
-                    if (cue.Text == previous.Text && (cue.Start < previous.End || previous.End - previous.Start < SampleRate / 4))
+                    if (cue.Voice == previous.Voice && cue.Text == previous.Text &&
+                        (cue.Start < previous.End || previous.End - previous.Start < SampleRate / 4))
                     {
                         previous.End = Math.Max(previous.End, cue.End);
                         continue;
                     }
                     // Near-simultaneous subtitles share one narrator. Some automatic tracks also emit
                     // a very short copy immediately before the full line appears.
-                    if (cue.Start - previous.Start < SampleRate / 4)
+                    if (cue.Voice == previous.Voice && cue.Start - previous.Start < SampleRate / 4)
                     {
                         if (cue.Text.StartsWith(previous.Text + " ", StringComparison.Ordinal))
                             previous.Text = cue.Text;
@@ -338,9 +362,10 @@ namespace CustomYouTubeDownloader
                     }
                     if (cue.Start < previous.End)
                     {
-                        if (cue.Text.StartsWith(previous.Text + " ", StringComparison.Ordinal))
+                        if (cue.Voice == previous.Voice && cue.Text.StartsWith(previous.Text + " ", StringComparison.Ordinal))
                             cue.Text = cue.Text.Substring(previous.Text.Length + 1);
                         previous.End = cue.Start;
+                        if (previous.End <= previous.Start) merged.RemoveAt(merged.Count - 1);
                     }
                 }
                 merged.Add(cue);
@@ -351,7 +376,7 @@ namespace CustomYouTubeDownloader
                 var prev = phrases.LastOrDefault();
                 // Automatic captions can split a spoken phrase into tiny pieces. Read adjacent
                 // fragments in one breath, keeping sentence boundaries and the surrounding time window.
-                if (prev != null && cue.Start - prev.End < SampleRate / 8 &&
+                if (prev != null && prev.Voice == cue.Voice && cue.Start - prev.End < SampleRate / 8 &&
                     Math.Min(prev.End - prev.Start, cue.End - cue.Start) < 3 * SampleRate / 2 &&
                     cue.End - prev.Start <= 6 * SampleRate && char.IsLower(cue.Text[0]) &&
                     char.IsLetterOrDigit(prev.Text[prev.Text.Length - 1]) && !prev.Text.StartsWith("-", StringComparison.Ordinal))
@@ -371,6 +396,39 @@ namespace CustomYouTubeDownloader
                 int.Parse(parts[1], CultureInfo.InvariantCulture)) * 60 + int.Parse(parts[2], CultureInfo.InvariantCulture)) *
                 1000 + int.Parse(parts[3], CultureInfo.InvariantCulture));
             return checked((milliseconds * SampleRate + 500) / 1000);
+        }
+
+        private static void MatchCharacterVoices(string tools, string video, string stage, List<Cue> cues,
+            Action<DownloadProgress> progress, CancellationToken token)
+        {
+            int automatic = cues.Count(cue => cue.Voice == CharacterVoice.Auto);
+            if (automatic == 0) return;
+            string audio = Path.Combine(stage, "character-source.pcm");
+            string container = Path.GetExtension(video).Equals(".mp4", StringComparison.OrdinalIgnoreCase) ? "mov" : "matroska";
+            string track = CaptionWorker.OriginalAudioMap(tools, video, token);
+            var decoded = CaptionWorker.RunProcess(PlatformTools.Find(tools, "ffmpeg"), new[] {
+                "-nostdin", "-v", "error", "-n", "-f", container, "-i", video, "-map", track,
+                "-af", "highpass=f=65,lowpass=f=800",
+                "-ac", "1", "-ar", CharacterVoices.AnalysisRate.ToString(CultureInfo.InvariantCulture), "-f", "s16le", audio
+            }, stage, token, null);
+            if (decoded.ExitCode != 0 || !File.Exists(audio))
+                throw new IOException("Could not analyze the source dialogue for character voices.");
+            using (var reader = new BinaryReader(File.OpenRead(audio)))
+            {
+                int assigned = 0;
+                foreach (var cue in cues)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (cue.Voice != CharacterVoice.Auto) continue;
+                    cue.Voice = CharacterVoices.Estimate(reader, (double)cue.Start / SampleRate, (double)cue.End / SampleRate);
+                    if (++assigned % 40 == 0)
+                        Report(progress, "Matching character voices (" + assigned + " of " + automatic + ")…", assigned * 100.0 / automatic);
+                }
+            }
+            int low = cues.Count(cue => cue.Voice == CharacterVoice.Lower);
+            int high = cues.Count(cue => cue.Voice == CharacterVoice.Higher);
+            Report(progress, "Voice assignments: " + low + " lower, " + high + " higher, " +
+                (cues.Count - low - high) + " narrator.", 100);
         }
 
         // Optional asides react to specific story beats in the translated dialogue. They never
@@ -464,25 +522,49 @@ namespace CustomYouTubeDownloader
         }
 
         private static void SpeakTimeline(string tools, string stage, string pcm, List<Cue> cues, double duration,
-            NarrationStyle style, Action<DownloadProgress> progress, CancellationToken token)
+            NarrationStyle style, CharacterVoiceEngine.Settings engine, Action<DownloadProgress> progress, CancellationToken token)
         {
+            using (var neural = engine == null ? null : new CharacterVoiceEngine(engine))
 #if !PORTABLE
-            var format = new SpeechAudioFormatInfo(SampleRate, AudioBitsPerSample.Sixteen, AudioChannel.Mono);
-            using (var voice = new SpeechSynthesizer())
+            using (var voice = engine == null ? new SpeechSynthesizer() : null)
 #endif
             using (var output = new FileStream(pcm, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
+                Func<string, int, int, CharacterVoice, byte[]> speak;
+                if (neural != null)
+                {
+                    speak = (text, rate, pitch, character) => TrimSilence(neural.Speak(text, character, rate, token));
+                    Report(progress, "Using the installed local neural voices…", null);
+                }
 #if PORTABLE
-                var narrator = new NativeNarrator(tools, stage, token);
-                Func<string, int, int, byte[]> speak = (text, rate, pitch) =>
-                    TrimSilence(narrator.Speak(text, rate, pitch, token));
+                else
+                {
+                    var narrator = new NativeNarrator(tools, stage, token);
+                    speak = (text, rate, pitch, character) => TrimSilence(narrator.Speak(text, rate, pitch, token, character));
+                }
 #else
-                var english = voice.GetInstalledVoices().FirstOrDefault(v => v.Enabled && v.VoiceInfo.Culture.TwoLetterISOLanguageName == "en");
-                if (english == null)
-                    throw new InvalidOperationException("Install an English Windows desktop speech voice to create English audio.");
-                voice.SelectVoice(english.VoiceInfo.Name);
-                Func<string, int, int, byte[]> speak = (text, rate, pitch) =>
-                    TrimSilence(Synthesize(voice, format, text, rate, pitch, token));
+                else
+                {
+                    var format = new SpeechAudioFormatInfo(SampleRate, AudioBitsPerSample.Sixteen, AudioChannel.Mono);
+                    var english = voice.GetInstalledVoices().Where(v => v.Enabled && v.VoiceInfo.Culture.TwoLetterISOLanguageName == "en")
+                        .Select(v => v.VoiceInfo).ToArray();
+                    if (english.Length == 0)
+                        throw new InvalidOperationException("Install an English Windows desktop speech voice to create English audio.");
+                    var lower = english.FirstOrDefault(v => v.Gender == VoiceGender.Male);
+                    var higher = english.FirstOrDefault(v => v.Gender == VoiceGender.Female);
+                    var narrator = english.FirstOrDefault(v => v.Gender == VoiceGender.Neutral) ?? english[0];
+                    if (style == NarrationStyle.Cast && (lower == null || higher == null))
+                        Report(progress, "Only one English voice register is installed. Missing voices use a pitch-adjusted voice.", null);
+                    speak = (text, rate, pitch, character) =>
+                    {
+                        var chosen = character == CharacterVoice.Lower ? lower : character == CharacterVoice.Higher ? higher : narrator;
+                        if (chosen == null)
+                            pitch += character == CharacterVoice.Lower ? -15 : 15;
+                        string name = (chosen ?? narrator).Name;
+                        if (voice.Voice.Name != name) voice.SelectVoice(name);
+                        return TrimSilence(Synthesize(voice, format, text, rate, pitch, token));
+                    };
+                }
 #endif
                 long total = (long)Math.Round(duration * SampleRate);
                 int previousPercent = -1;
@@ -501,11 +583,12 @@ namespace CustomYouTubeDownloader
                     long budget = Math.Min(cue.End + SampleRate * 3 / 2, next) - cue.Start;
                     int baseRate = style == NarrationStyle.Serious ? -1 : 0;
                     int pitch = style == NarrationStyle.Serious ? -9 : 0;
-                    var speech = speak(cue.Text, baseRate, pitch);
+                    var character = style == NarrationStyle.Cast ? cue.Voice : CharacterVoice.Auto;
+                    var speech = speak(cue.Text, baseRate, pitch, character);
                     if (speech.Length > budget * 2)
                     {
                         int rate = Math.Min(6, baseRate + (int)Math.Ceiling(Math.Log(speech.Length / (2.0 * budget)) / Math.Log(1.12)));
-                        speech = speak(cue.Text, rate, pitch);
+                        speech = speak(cue.Text, rate, pitch, character);
                     }
                     if (speech.Length > budget * 2)
                         speech = FitSpeech(tools, stage, speech, budget, token);
@@ -518,7 +601,7 @@ namespace CustomYouTubeDownloader
                         Aside beat;
                         string line = SelectAside(cues, i, used, out beat);
                         if (line == null) continue;
-                        var aside = speak("Narrator's aside. " + line, 0, 9);
+                        var aside = speak("Narrator's aside. " + line, 0, 9, CharacterVoice.Auto);
                         if (asideAt + aside.Length / 2 + SampleRate / 3 > next) continue;
                         WriteSilence(output, asideAt * 2, token);
                         output.Write(aside, 0, aside.Length);

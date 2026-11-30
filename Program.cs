@@ -44,7 +44,7 @@ namespace CustomYouTubeDownloader
         private static readonly Color Secondary = StudioTheme.Muted;
         private static readonly Color Error = Color.FromArgb(155, 49, 43);
         private static readonly int[] QualityLimits = { 0, 2160, 1440, 1080, 720 };
-        private static readonly string[] StyleLabels = { "Faithful translation", "Serious storyteller", "Sarcastic storyteller" };
+        private static readonly string[] StyleLabels = { "Faithful translation", "Serious storyteller", "Sarcastic storyteller", "Character voices" };
         private static readonly string SettingsDirectory = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Custom YouTube Downloader");
         [DllImport("shlwapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -61,10 +61,13 @@ namespace CustomYouTubeDownloader
         private readonly ComboBox quality = CreateSelector("Video quality");
         private readonly ComboBox format = CreateSelector("Video format");
         private readonly ComboBox captions = CreateSelector("Subtitles");
+        private readonly ComboBox sourceAudio = CreateSelector("Source audio");
         private readonly ComboBox audioStyle = CreateStyleSelector();
+        private readonly Button englishTracksPreset = CreateButton("Use English tracks", false);
+        private readonly Button castPreset = CreateButton("Use character voices", false);
         private readonly CheckBox englishAudio = new CheckBox {
-            Text = "Add English audio (synthetic voice)", AccessibleName = "Add English audio",
-            AccessibleDescription = "Create a separate video with a spoken English track and the original audio.",
+            Text = "Generate synthetic English narration", AccessibleName = "Generate synthetic English narration",
+            AccessibleDescription = "Create a separate spoken English copy. Character voices exports only English audio and subtitles.",
             AutoSize = true, Anchor = AnchorStyles.Left, Margin = Padding.Empty, ForeColor = StudioTheme.Ink
         };
         private readonly NumericUpDown parallelDownloads = new NumericUpDown {
@@ -134,23 +137,47 @@ namespace CustomYouTubeDownloader
             quality.Items.AddRange(new object[] {
                 "Best available", "Up to 4K (2160p)", "Up to 1440p", "Up to 1080p", "Up to 720p"
             });
-            format.Items.AddRange(new object[] { "MKV · best quality", "MP4 · wider compatibility" });
+            format.Items.AddRange(new object[] { "MKV", "MP4" });
             captions.Items.AddRange(new object[] {
-                "None", "Original YouTube captions", "English subtitles", "Original + English"
+                "No subtitles", "Original subtitles", "English subtitles", "Original + English subtitles"
             });
+            sourceAudio.Items.AddRange(new object[] {
+                "YouTube default", "English + original", "English only", "Chinese only"
+            });
+            sourceAudio.AccessibleDescription = "Choose the original audio or request English or Chinese audio when offered on YouTube.";
             quality.SelectedIndex = preferences.Quality;
             format.SelectedIndex = preferences.Format;
             captions.SelectedIndex = preferences.Captions;
+            sourceAudio.SelectedIndex = (int)(preferences.PreferChineseAudio ? SourceAudioChoice.ChineseOnly :
+                preferences.EnglishAudioOnly ? SourceAudioChoice.EnglishOnly :
+                preferences.IncludeSourceEnglishAudio ? SourceAudioChoice.EnglishAndOriginal : SourceAudioChoice.Default);
             englishAudio.Checked = preferences.EnglishAudio;
+            englishTracksPreset.AccessibleDescription = "Save only the English audio and subtitles when YouTube offers English audio.";
+            englishTracksPreset.Click += delegate {
+                englishAudio.Checked = false;
+                captions.SelectedIndex = (int)CaptionMode.English;
+                sourceAudio.SelectedIndex = (int)SourceAudioChoice.EnglishOnly;
+                SetStatus("English tracks selected", "Start downloads to save YouTube’s English audio and English subtitles when available.", false);
+            };
+            castPreset.AccessibleDescription = "Create an English-only copy with voices matched to the original dialogue.";
+            castPreset.Click += delegate {
+                captions.SelectedIndex = (int)CaptionMode.English;
+                sourceAudio.SelectedIndex = (int)SourceAudioChoice.EnglishAndOriginal;
+                audioStyle.SelectedIndex = (int)NarrationStyle.Cast;
+                englishAudio.Checked = true;
+                SetStatus("Character voices selected", "Start downloads to create an English-only copy with different voices.", false);
+            };
             audioStyle.SelectedIndex = libraryStyle.SelectedIndex = (int)preferences.AudioStyle;
             audioStyle.Enabled = englishAudio.Checked;
             englishAudio.CheckedChanged += delegate {
                 audioStyle.Enabled = englishAudio.Checked && activeDownload == null;
+                UseOriginalForCast();
                 UpdateFormatHint();
             };
             audioStyle.SelectedIndexChanged += delegate {
                 if (libraryStyle.SelectedIndex != audioStyle.SelectedIndex)
                     libraryStyle.SelectedIndex = audioStyle.SelectedIndex;
+                UseOriginalForCast();
                 UpdateFormatHint();
             };
             libraryStyle.SelectedIndexChanged += delegate {
@@ -219,6 +246,17 @@ namespace CustomYouTubeDownloader
             showDetails.Click += delegate { ShowOperationDetails(); };
             format.SelectedIndexChanged += delegate { UpdateFormatHint(); };
             captions.SelectedIndexChanged += delegate { UpdateFormatHint(); };
+            sourceAudio.SelectedIndexChanged += delegate {
+                if (SourceAudio == SourceAudioChoice.ChineseOnly)
+                {
+                    englishAudio.Checked = false;
+                    captions.SelectedIndex = (int)CaptionMode.English;
+                }
+                if (SourceAudio == SourceAudioChoice.EnglishOnly)
+                    englishAudio.Checked = false;
+                UpdateFormatHint();
+            };
+            UseOriginalForCast();
             tabs.SelectedIndexChanged += delegate {
                 ShowStudioPage();
                 AcceptButton = tabs.SelectedIndex == 0 ? download : null;
@@ -356,7 +394,7 @@ namespace CustomYouTubeDownloader
         {
             var selector = CreateSelector("English narration style");
             selector.Items.AddRange(StyleLabels);
-            selector.AccessibleDescription = "Choose faithful English dialogue, a serious narrator, or a narrator with occasional sarcastic remarks.";
+            selector.AccessibleDescription = "Choose single-voice narration or character voices for a copy with English-only audio and subtitles.";
             selector.MaximumSize = new Size(252, 0);
             return selector;
         }
@@ -567,14 +605,17 @@ namespace CustomYouTubeDownloader
             {
                 if (dub)
                 {
-                    savedFile = await EnglishDubWorker.RunAsync(ToolsDirectory(), null, video.FilePath,
-                        (NarrationStyle)libraryStyle.SelectedIndex, updates.Report, token);
+                    var selectedStyle = (NarrationStyle)libraryStyle.SelectedIndex;
+                    savedFile = await EnglishDubWorker.RunAsync(ToolsDirectory(), historyStore.SourceUrlForFile(video.FilePath),
+                        video.FilePath, selectedStyle, updates.Report, token);
                     operationDetails.Add("English audio saved in " + savedFile);
-                    SetStatus("English audio ready", Path.GetFileName(savedFile), false);
+                    SetStatus(selectedStyle == NarrationStyle.Cast ? "English-only copy ready" : "English audio ready",
+                        Path.GetFileName(savedFile), false);
                     FinishProgress(true);
                     return;
                 }
-                var result = await CaptionWorker.RunAsync(ToolsDirectory(), null, video.FilePath, CaptionMode.English, updates.Report, token);
+                var result = await CaptionWorker.RunAsync(ToolsDirectory(), historyStore.SourceUrlForFile(video.FilePath),
+                    video.FilePath, CaptionMode.English, updates.Report, token, saveForPlayback: true);
                 SetStatus(result.Count > 0 ? "English subtitles ready" : "No English subtitles saved", result.Message, result.Count == 0);
                 FinishProgress(result.Count > 0);
             }
@@ -803,6 +844,9 @@ namespace CustomYouTubeDownloader
                         Destination = job.Destination == null ? null : job.Destination.DirectoryPath,
                         PlaylistPosition = job.PlaylistPosition, MaxHeight = QualityLimits[quality.SelectedIndex],
                         CompatibleMp4 = format.SelectedIndex == 1, Captions = (CaptionMode)captions.SelectedIndex,
+                        IncludeSourceEnglishAudio = SourceAudio == SourceAudioChoice.EnglishAndOriginal || SourceAudio == SourceAudioChoice.EnglishOnly,
+                        EnglishAudioOnly = SourceAudio == SourceAudioChoice.EnglishOnly,
+                        PreferChineseAudio = SourceAudio == SourceAudioChoice.ChineseOnly,
                         EnglishAudio = englishAudio.Checked, AudioStyle = (NarrationStyle)audioStyle.SelectedIndex
                     });
                 }
@@ -823,7 +867,10 @@ namespace CustomYouTubeDownloader
                     summary += " · subtitle issues on " + totals.SubtitleIssues;
                 if (totals.AudioIssues > 0)
                     summary += " · retry English audio for " + totals.AudioIssues + " in History";
-                SetStatus(totals.Saved > 0 ? "Downloads finished" : "No videos downloaded", summary + ".", totals.Saved == 0);
+                summary += ".";
+                if (entries.Count == 1 && !String.IsNullOrEmpty(entries[0].SourceAudioNote))
+                    summary += " " + entries[0].SourceAudioNote;
+                SetStatus(totals.Saved > 0 ? "Downloads finished" : "No videos downloaded", summary, totals.Saved == 0);
                 FinishProgress(totals.Saved > 0);
             }
             catch (OperationCanceledException)
@@ -896,8 +943,12 @@ namespace CustomYouTubeDownloader
                 {
                     var updates = display.Stage(index, entry.Title, "Downloading", "Saving to " + target);
                     var result = await DownloadWorker.RunAsync(ToolsDirectory(), entry.Url, target,
-                        entry.MaxHeight, entry.CompatibleMp4, updates.Report, token, entry.PlaylistPosition);
+                        entry.MaxHeight, entry.CompatibleMp4, updates.Report, token, entry.PlaylistPosition, entry.IncludeSourceEnglishAudio,
+                        entry.EnglishAudioOnly, entry.PreferChineseAudio);
                     entry.FilePath = result.FilePath;
+                    entry.SourceAudioNote = result.SourceAudioNote;
+                    if (!String.IsNullOrEmpty(result.SourceAudioNote))
+                        operationDetails.Add(entry.Title + ": " + result.SourceAudioNote);
                 }
                 savedFile = entry.FilePath;
                 if (entry.Title.StartsWith("YouTube video · ", StringComparison.Ordinal))
@@ -909,6 +960,7 @@ namespace CustomYouTubeDownloader
                 entry.State = entry.EnglishAudio ? HistoryState.Running : HistoryState.Completed;
                 entry.Note = entry.EnglishAudio ? "Original saved. English audio is pending." :
                     needsPostprocessing ? "Video saved. Subtitles may be incomplete." : "Video saved.";
+                if (!String.IsNullOrEmpty(entry.SourceAudioNote)) entry.Note += " " + entry.SourceAudioNote;
                 return needsPostprocessing;
             }
             catch (OperationCanceledException)
@@ -936,6 +988,7 @@ namespace CustomYouTubeDownloader
         {
             string sourceFile = entry.FilePath;
             bool subtitleIssue = false;
+            string subtitleNote = null;
             try
             {
                 token.ThrowIfCancellationRequested();
@@ -945,15 +998,17 @@ namespace CustomYouTubeDownloader
                     try
                     {
                         var result = await CaptionWorker.RunAsync(ToolsDirectory(), entry.Url, sourceFile,
-                            entry.Captions, updates.Report, token);
+                            entry.Captions, updates.Report, token, saveForPlayback: true);
                         totals.Subtitles += result.Count;
                         subtitleIssue = result.MissingRequested;
+                        subtitleNote = result.Message;
                         operationDetails.Add(entry.Title + ": " + result.Message);
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
                     {
                         subtitleIssue = true;
+                        subtitleNote = "Subtitles: " + ex.Message;
                         operationDetails.Add(entry.Title + " subtitle issue: " + ex.Message);
                     }
                     if (subtitleIssue)
@@ -970,8 +1025,8 @@ namespace CustomYouTubeDownloader
                 }
                 entry.State = HistoryState.Completed;
                 entry.Note = entry.EnglishAudio ? "Video with English audio saved." : "Video saved.";
-                if (entry.Captions != CaptionMode.None)
-                    entry.Note += subtitleIssue ? " Some requested subtitles were unavailable." : " Requested subtitles are ready.";
+                if (!String.IsNullOrEmpty(entry.SourceAudioNote)) entry.Note += " " + entry.SourceAudioNote;
+                if (!String.IsNullOrEmpty(subtitleNote)) entry.Note += " " + subtitleNote;
             }
             catch (OperationCanceledException)
             {
@@ -1183,6 +1238,9 @@ namespace CustomYouTubeDownloader
             quality.Enabled = !working;
             format.Enabled = !working;
             captions.Enabled = !working;
+            englishTracksPreset.Enabled = !working;
+            castPreset.Enabled = !working;
+            sourceAudio.Enabled = !working;
             englishAudio.Enabled = !working;
             audioStyle.Enabled = !working && englishAudio.Checked;
             parallelDownloads.Enabled = !working;
@@ -1316,12 +1374,29 @@ namespace CustomYouTubeDownloader
                 {
                     case NarrationStyle.Serious: hint.Text = "A measured voice reads the translated dialogue."; return;
                     case NarrationStyle.Sarcastic: hint.Text = "Adds occasional dry remarks during pauses in the dialogue."; return;
+                    case NarrationStyle.Cast: hint.Text = "Matches voices to the dialogue and creates an English-only copy."; return;
                     default: hint.Text = "Reads the English translation in a neutral voice."; return;
                 }
             }
-            hint.Text = format.SelectedIndex == 1
-                ? "Uses H.264 and AAC when available. Some videos offer higher resolutions in MKV."
-                : "Keeps the best available streams at your selected quality.";
+            switch (SourceAudio)
+            {
+                case SourceAudioChoice.EnglishOnly: hint.Text = "Keeps only English audio when YouTube supplies it."; break;
+                case SourceAudioChoice.ChineseOnly: hint.Text = "Keeps Chinese audio when offered and selects English subtitles."; break;
+                default:
+                    hint.Text = SourceAudio != SourceAudioChoice.Default || captions.SelectedIndex != (int)CaptionMode.None
+                        ? "Choose a saved track in your player's audio or subtitle menu."
+                        : "The video will use YouTube’s selected audio track.";
+                    break;
+            }
+        }
+
+        private SourceAudioChoice SourceAudio { get { return (SourceAudioChoice)sourceAudio.SelectedIndex; } }
+
+        private void UseOriginalForCast()
+        {
+            if (englishAudio.Checked && audioStyle.SelectedIndex == (int)NarrationStyle.Cast &&
+                (SourceAudio == SourceAudioChoice.EnglishOnly || SourceAudio == SourceAudioChoice.ChineseOnly))
+                sourceAudio.SelectedIndex = (int)SourceAudioChoice.EnglishAndOriginal;
         }
 
         private void SavePreferences(string location)
@@ -1332,6 +1407,9 @@ namespace CustomYouTubeDownloader
             preferences.Quality = quality.SelectedIndex;
             preferences.Format = format.SelectedIndex;
             preferences.Captions = captions.SelectedIndex;
+            preferences.IncludeSourceEnglishAudio = SourceAudio == SourceAudioChoice.EnglishAndOriginal || SourceAudio == SourceAudioChoice.EnglishOnly;
+            preferences.EnglishAudioOnly = SourceAudio == SourceAudioChoice.EnglishOnly;
+            preferences.PreferChineseAudio = SourceAudio == SourceAudioChoice.ChineseOnly;
             preferences.EnglishAudio = englishAudio.Checked;
             preferences.AudioStyle = (NarrationStyle)audioStyle.SelectedIndex;
             preferences.ParallelDownloads = Decimal.ToInt32(parallelDownloads.Value);

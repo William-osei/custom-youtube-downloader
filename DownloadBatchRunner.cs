@@ -11,7 +11,7 @@ namespace CustomYouTubeDownloader
         internal static async Task RunAsync(IList<string> videoKeys, int limit, Func<int, Task<bool>> transfer,
             Func<int, Task> postprocess, CancellationToken token)
         {
-            if (limit < 1 || limit > 4)
+            if (limit < 1 || limit > AppPreferences.MaxParallelDownloads)
                 throw new ArgumentOutOfRangeException("limit");
 
             var byVideo = new Dictionary<string, Queue<int>>(StringComparer.OrdinalIgnoreCase);

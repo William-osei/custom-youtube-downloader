@@ -50,12 +50,15 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Transcript review tests failed.' }
 
     if ($Media) {
+        & $captions --media (Join-Path $PSScriptRoot 'tools')
+        if ($LASTEXITCODE -ne 0) { throw 'Offline subtitle playback verification failed.' }
         $audioTest = Join-Path $run 'EnglishAudioTests.exe'
         & $compiler /nologo /target:exe /codepage:65001 "/out:$audioTest" /r:System.Web.Extensions.dll `
             (Join-Path $PSScriptRoot 'tests\EnglishAudioTests.cs')
         if ($LASTEXITCODE -ne 0) { throw 'English audio test compilation failed.' }
         & $audioTest $application (Join-Path $PSScriptRoot 'tools') (Join-Path $run 'media')
         if ($LASTEXITCODE -ne 0) { throw 'English audio verification failed.' }
+        & (Join-Path $PSScriptRoot 'tests\SourceAudioTests.ps1') -Application $application
     }
 }
 finally {

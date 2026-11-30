@@ -72,6 +72,38 @@ internal static partial class WindowLayoutTests
             Convert.ToInt32(item["State"]));
     }
 
+    private static async Task CheckMaximumDownloads(Assembly app)
+    {
+        var worker = app.GetType("CustomYouTubeDownloader.DownloadBatchRunner", true);
+        var run = worker.GetMethod("RunAsync", BindingFlags.Static | BindingFlags.NonPublic);
+        var videos = Enumerable.Range(1, 21).Select(index => index.ToString()).ToList();
+        var releases = videos.Select(_ => new TaskCompletionSource<bool>()).ToArray();
+        int started = 0;
+        Func<int, Task<bool>> transfer = index =>
+        {
+            started++;
+            return releases[index].Task;
+        };
+        Func<int, Task> postprocess = _ => Task.FromResult(0);
+        var pending = (Task)run.Invoke(null, new object[] { videos, 20, transfer, postprocess, CancellationToken.None });
+        Exception failure = null;
+        try
+        {
+            await WaitFor(() => pending.IsCompleted || started >= 20, "The queue did not launch all twenty allowed transfers.");
+            if (pending.IsCompleted) await pending;
+            Require(started == 20, "The queue exceeded twenty simultaneous downloads.");
+            releases[0].TrySetResult(false);
+            await WaitFor(() => started == 21, "The twenty-first transfer did not wait for a free slot.");
+        }
+        catch (Exception ex) { failure = ex; }
+        finally
+        {
+            foreach (var release in releases) release.TrySetResult(false);
+        }
+        await pending;
+        if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
     private static async Task CheckDownloadQueue(Form form, string profile)
     {
         string tools = Directory.CreateDirectory(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "tools")).FullName;
@@ -87,6 +119,8 @@ internal static partial class WindowLayoutTests
         var input = FormField<TextBox>(form, "url");
         var limit = FormField<NumericUpDown>(form, "parallelDownloads");
         var english = FormField<CheckBox>(form, "englishAudio");
+        var sourceAudio = FormField<ComboBox>(form, "sourceAudio");
+        var preset = FormField<Button>(form, "englishTracksPreset");
         var style = FormField<ComboBox>(form, "audioStyle");
         var tabs = Descendants(form).OfType<TabControl>().Single();
         Func<string, string> marker = id => Path.Combine(tools, id);
@@ -103,6 +137,7 @@ internal static partial class WindowLayoutTests
         input.Text = "https://www.youtube.com/playlist?list=PL1234567890123456" + Environment.NewLine + watch + "batchtest04";
         start.PerformClick();
         await WaitFor(() => started("batchtest01") && started("batchtest02"), "Two playlist transfers never overlapped.");
+        Require(!sourceAudio.Enabled && !preset.Enabled, "The source track controls changed during an active batch.");
         Require(!started("batchtest03") && !started("batchtest04"), "The batch exceeded its transfer limit.");
         release("batchtest01");
         await WaitFor(() => started("batchtest03"), "The next transfer did not start when a slot opened.");
@@ -110,8 +145,11 @@ internal static partial class WindowLayoutTests
         release("batchtest02"); release("batchtest03"); release("batchtest04");
         await WaitFor(() => start.Enabled, "Mixed playlist batch did not finish.");
         var rows = QueueHistory(profile);
+        Require(rows.All(row => (bool)row["IncludeSourceEnglishAudio"]),
+            "Playlist items and individual videos should both remember the YouTube English audio preference.");
         Require(rows.Count(row => State(form, row) == "Completed") == 3 &&
-            rows.Count(row => State(form, row) == "Failed") == 1, "One failed transfer affected other entries.");
+            rows.Count(row => State(form, row) == "Failed") == 1, "Unexpected mixed batch results. " +
+                String.Join(" | ", rows.Select(row => State(form, row) + ": " + row["Note"])));
         foreach (var row in rows.Where(row => State(form, row) == "Completed"))
         {
             string path = (string)row["FilePath"];
@@ -218,6 +256,26 @@ internal static partial class WindowLayoutTests
         Require(savedStyle(legacy) == 0, "Older settings should use faithful translation.");
         File.WriteAllText(settings, "{\"englishAudio\":true,\"audioStyle\":99}");
         Require(savedStyle(legacy) == 0, "Unknown styles should use faithful translation.");
+        File.WriteAllText(settings, "{\"captions\":0,\"englishAudio\":true}");
+        using (var oldForm = CreateForm(app, legacy))
+        {
+            var source = FormField<ComboBox>(oldForm, "sourceAudio");
+            Require((string)source.SelectedItem == "English + original" && FormField<ComboBox>(oldForm, "captions").SelectedIndex == 0 &&
+                FormField<CheckBox>(oldForm, "englishAudio").Checked, "Loading old preferences altered the subtitle or narration selection.");
+        }
+        File.WriteAllText(settings, "{\"captions\":2,\"includeSourceEnglishAudio\":false}");
+        var restored = load.Invoke(null, new object[] { legacy });
+        Require(!(bool)preferences.GetField("IncludeSourceEnglishAudio").GetValue(restored) &&
+            (int)preferences.GetField("Captions").GetValue(restored) == 2, "Explicit source audio and caption preferences were lost.");
+
+        var parallel = preferences.GetField("ParallelDownloads");
+        File.WriteAllText(settings, "{\"parallelDownloads\":4}");
+        restored = load.Invoke(null, new object[] { legacy });
+        Require((int)parallel.GetValue(restored) == 4, "The prior download limit should remain selected.");
+        parallel.SetValue(restored, 20);
+        preferences.GetMethod("Save").Invoke(restored, null);
+        restored = load.Invoke(null, new object[] { legacy });
+        Require((int)parallel.GetValue(restored) == 20, "The maximum download limit did not persist.");
 
         Type store = app.GetType("CustomYouTubeDownloader.DownloadHistoryStore");
         object history = Activator.CreateInstance(store, legacy);

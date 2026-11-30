@@ -38,3 +38,7 @@ The app can use available English subtitles to create an English voice track. To
 Run `sh setup-translation.sh` in the extracted folder containing this guide. It downloads the multilingual medium Q5 model (539 MB), verifies its SHA-256 checksum, and stores it in your user settings. If you already have a compatible multilingual whisper.cpp model, you can set `CYD_WHISPER_MODEL` to its absolute path and start the app from that environment.
 
 For tools installed in a custom directory, set `CYD_TOOLS_DIR` to its absolute path. Video downloads use yt-dlp, Node.js, FFmpeg and FFprobe. You can open the app and browse your saved library before installing the download tools.
+
+## Optional character voices
+
+Run `python3 setup-voices.py` with Python 3.12 from the extracted release folder to install the offline Kokoro voice model. **Use character voices** uses this model when present. The setup downloads 99 MiB of model data and a Python runtime library. Once installed, speech is generated locally.

@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
@@ -19,6 +20,9 @@ namespace CustomYouTubeDownloader
         private readonly ListBox lines = new();
         private readonly TextBox text = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap };
         private readonly ComboBox language = new() { MinWidth = 140, MaxDropDownHeight = 240 };
+        private readonly ComboBox cueVoice = new() {
+            ItemsSource = new[] { "Automatic", "Lower voice", "Higher voice", "Narrator" }, MinWidth = 112
+        };
         private readonly Button listen = new() { Content = "Listen to original" };
         private readonly Button generate = new() { Content = "Retranslate from audio" };
         private readonly Button save = new() { Content = "Save corrections" };
@@ -55,6 +59,12 @@ namespace CustomYouTubeDownloader
             actions.Children.Add(labels);
             actions.Children.Add(generate);
             actions.Children.Add(listen);
+            var voiceField = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 2, 8, 2) };
+            voiceField.Children.Add(new TextBlock { Text = "Character voice", VerticalAlignment = VerticalAlignment.Center });
+            voiceField.Children.Add(cueVoice);
+            actions.Children.Add(voiceField);
+            AutomationProperties.SetName(cueVoice, "Character voice for selected line");
+            AutomationProperties.SetHelpText(cueVoice, "Override the speaker voice for this line when you render a character dub.");
             AddRow(grid, actions, 1);
             AddRow(grid, text, 2);
             AddRow(grid, status, 3);
@@ -70,13 +80,8 @@ namespace CustomYouTubeDownloader
             foreach (var button in new[] { listen, generate, save, discard, close }) button.Margin = new Thickness(3, 2);
             ToolTip.SetTip(generate, "Translate the original audio again and keep the previous transcript beside the video.");
             lines.SelectionChanged += (_, _) => ReadSelection();
-            text.TextChanged += (_, _) => {
-                int index = lines.SelectedIndex;
-                if (loading || index < 0) return;
-                document.Lines[index].Text = (text.Text ?? "").ReplaceLineEndings("\n");
-                status.Text = document.HasChanges ? "Unsaved corrections" : "";
-                UpdateActions();
-            };
+            text.TextChanged += (_, _) => UpdateLine();
+            cueVoice.SelectionChanged += (_, _) => UpdateLine();
             listen.Click += async (_, _) => await Listen();
             save.Click += (_, _) => Save();
             generate.Click += async (_, _) => await Translate();
@@ -117,7 +122,11 @@ namespace CustomYouTubeDownloader
 
         private void RefreshRows(int index)
         {
-            lines.ItemsSource = document.Lines.Select(l => l.Timestamp + "    " + l.Text.Replace('\n', ' ')).ToArray();
+            lines.ItemsSource = document.Lines.Select(line => {
+                string spoken = line.Text;
+                CharacterVoices.ReadDirective(ref spoken);
+                return line.Timestamp + "    " + spoken.Replace('\n', ' ');
+            }).ToArray();
             lines.SelectedIndex = Math.Clamp(index, 0, document.Lines.Count - 1);
             ReadSelection();
         }
@@ -126,8 +135,23 @@ namespace CustomYouTubeDownloader
         {
             if (!retranslating) job?.Cancel();
             loading = true;
-            try { text.Text = lines.SelectedIndex < 0 ? "" : document.Lines[lines.SelectedIndex].Text; }
+            try
+            {
+                string spoken = lines.SelectedIndex < 0 ? "" : document.Lines[lines.SelectedIndex].Text;
+                cueVoice.SelectedIndex = (int)CharacterVoices.ReadDirective(ref spoken);
+                text.Text = spoken;
+            }
             finally { loading = false; }
+            UpdateActions();
+        }
+
+        private void UpdateLine()
+        {
+            int index = lines.SelectedIndex;
+            if (loading || index < 0) return;
+            string spoken = (text.Text ?? "").ReplaceLineEndings("\n");
+            document.Lines[index].Text = CharacterVoices.ApplyDirective(spoken, (CharacterVoice)cueVoice.SelectedIndex);
+            status.Text = document.HasChanges ? "Unsaved corrections" : "";
             UpdateActions();
         }
 
@@ -136,6 +160,7 @@ namespace CustomYouTubeDownloader
             bool ready = job == null;
             listen.IsEnabled = ready && lines.SelectedIndex >= 0;
             text.IsEnabled = !retranslating && lines.SelectedIndex >= 0;
+            cueVoice.IsEnabled = text.IsEnabled;
             save.IsEnabled = ready && document.HasChanges;
             language.IsEnabled = ready;
             generate.IsEnabled = retranslating || (ready && !document.HasChanges);

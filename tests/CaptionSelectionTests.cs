@@ -14,6 +14,8 @@ internal static class CaptionSelectionTests
 
     private static int Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == "--media")
+            return CheckPlayback(Path.GetFullPath(args[1]));
         if (args.Length != 0)
             return RunCaptionFixture(args);
 
@@ -59,6 +61,7 @@ internal static class CaptionSelectionTests
             result = Captions(directory, video, CaptionMode.Original);
             Require(result.MissingRequested && result.Count == 0 && !File.Exists(requests),
                 "A different language should not count as the requested original subtitle.");
+            CheckSourceCaptions(directory, video, english, metadata);
             CheckLocalTranslation(directory);
             Console.WriteLine("Caption selection, translation source, model and transcript recovery checks passed.");
             return 0;
@@ -80,6 +83,112 @@ internal static class CaptionSelectionTests
                 File.Delete(file);
             Directory.Delete(directory);
         }
+    }
+
+    private static void CheckSourceCaptions(string directory, string video, string english, string metadata)
+    {
+        File.Delete(english);
+        File.WriteAllText(metadata, "{\"language\":\"vi\",\"subtitles\":{\"en\":{},\"en-GB\":{}},\"automatic_captions\":{\"en\":{},\"vi-orig\":{}}}");
+        File.WriteAllText(Path.Combine(directory, "skip-manual-en"), "");
+        var result = Captions(directory, video, CaptionMode.English);
+        Require(!result.MissingRequested && File.ReadAllText(english) == Cue + "en",
+            "A broken manual en track should fall back to the automatic English track.");
+        File.Delete(english);
+        File.WriteAllText(metadata, "{\"language\":\"vi\",\"subtitles\":{\"en\":{},\"en-GB\":{}},\"automatic_captions\":{}}");
+        result = Captions(directory, video, CaptionMode.English);
+        Require(!result.MissingRequested && File.ReadAllText(english) == Cue + "en-GB",
+            "A valid regional subtitle should be published as the English SRT.");
+        File.Delete(Path.Combine(directory, "skip-manual-en"));
+        File.Delete(english);
+        File.Delete(Path.Combine(directory, "requests.txt"));
+        File.WriteAllText(Path.Combine(directory, "rate-limit"), "");
+        result = Captions(directory, video, CaptionMode.English);
+        Require(result.MissingRequested && result.Message.Contains("HTTP 429") &&
+            File.ReadAllLines(Path.Combine(directory, "requests.txt")).Length == 1,
+            "A rate-limited caption request should be reported without retrying each English variant.");
+        File.Delete(Path.Combine(directory, "rate-limit"));
+    }
+
+    private static int CheckPlayback(string tools)
+    {
+        string folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "cyd-playback-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            foreach (string ext in new[] { "mkv", "mp4" })
+            {
+                string video = Path.Combine(folder, "test." + ext);
+                string english = Path.ChangeExtension(video, ".en.srt");
+                string vietnamese = Path.ChangeExtension(video, ".vi.srt");
+                File.WriteAllText(vietnamese, Cue + "Original captions.\n", new UTF8Encoding(false));
+                File.WriteAllText(english, Cue + "Turn right at the bridge.\n", new UTF8Encoding(false));
+                var make = CaptionWorker.RunProcess(PlatformTools.Find(tools, "ffmpeg"), new[] {
+                    "-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "color=s=96x64:r=10:d=1",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-f", "lavfi", "-i", "sine=frequency=220:duration=1",
+                    "-i", vietnamese, "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s", "-c:v", "mpeg4", "-c:a", "aac",
+                    "-c:s", ext == "mp4" ? "mov_text" : "srt", "-metadata:s:a:0", "language=vie", "-metadata:s:a:1", "language=eng",
+                    "-metadata:s:s:0", "language=vie", "-disposition:s:0", "default", video }, folder, CancellationToken.None, null);
+                Require(make.ExitCode == 0, "Could not create the " + ext + " test input.");
+                string before = PacketHashes(tools, video);
+                var result = CaptionWorker.RunAsync(tools, null, video, CaptionMode.English, null, CancellationToken.None, true).Result;
+                Require(!result.MissingRequested && result.Count == 1, ext + " embedding failed. " + result.Message);
+                CheckTracks(tools, video, before, "Turn right at the bridge.");
+                DateTime written = File.GetLastWriteTimeUtc(video);
+                result = CaptionWorker.RunAsync(tools, null, video, CaptionMode.English, null, CancellationToken.None, true).Result;
+                Require(!result.MissingRequested && File.GetLastWriteTimeUtc(video) == written, "Repeat should reuse the embedded " + ext + " track.");
+                File.WriteAllText(english, Cue + "Turn left at the bridge.\n", new UTF8Encoding(false));
+                using (var cts = new CancellationTokenSource())
+                {
+                    bool cancelled = false;
+                    try { CaptionWorker.RunAsync(tools, null, video, CaptionMode.English, _ => cts.Cancel(), cts.Token, true).GetAwaiter().GetResult(); }
+                    catch (OperationCanceledException) { cancelled = true; }
+                    Require(cancelled && File.GetLastWriteTimeUtc(video) == written, "Cancellation changed the " + ext + " file.");
+                }
+                result = CaptionWorker.RunAsync(tools, null, video, CaptionMode.English, null, CancellationToken.None, true).Result;
+                Require(!result.MissingRequested, "Could not embed edited " + ext + " captions. " + result.Message);
+                CheckTracks(tools, video, before, "Turn left at the bridge.");
+            }
+            string bad = Path.Combine(folder, "damaged.mkv");
+            File.WriteAllText(bad, "sample");
+            File.WriteAllText(Path.ChangeExtension(bad, ".en.srt"), Cue + "External subtitles.");
+            var fallback = CaptionWorker.RunAsync(tools, null, bad, CaptionMode.English, null, CancellationToken.None, true).Result;
+            Require(fallback.Count == 1 && fallback.MissingRequested && fallback.Message.Contains("beside the video") &&
+                File.ReadAllText(bad) == "sample", "Embedding failure should preserve the video and report the saved SRT.");
+            Console.WriteLine("Embedded MP4/MKV captions, player defaults, stream preservation, edits, cancellation and repeat checks passed.");
+            return 0;
+        }
+        catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        finally
+        {
+            foreach (string path in Directory.GetFiles(folder)) File.Delete(path);
+            Directory.Delete(folder);
+        }
+    }
+
+    private static string PacketHashes(string tools, string video)
+    {
+        var result = CaptionWorker.RunProcess(PlatformTools.Find(tools, "ffmpeg"), new[] {
+            "-nostdin", "-v", "error", "-i", video, "-map", "0:v", "-map", "0:a", "-c", "copy",
+            "-f", "streamhash", "-hash", "sha256", "-" }, Path.GetDirectoryName(video), CancellationToken.None, null);
+        string[] hashes = result.Readout.Split('\n').Where(line => line.Length > 0 && char.IsDigit(line[0])).ToArray();
+        Require(result.ExitCode == 0 && hashes.Length == 3,
+            "Could not fingerprint video and both audio streams.");
+        return String.Join("\n", hashes);
+    }
+
+    private static void CheckTracks(string tools, string video, string before, string text)
+    {
+        Require(PacketHashes(tools, video) == before, "A video or audio stream changed.");
+        var subs = CaptionWorker.RunProcess(PlatformTools.Find(tools, "ffprobe"), new[] {
+            "-v", "error", "-select_streams", "s", "-show_entries", "stream_tags=language:stream_disposition=default",
+            "-of", "compact=p=0", video }, Path.GetDirectoryName(video), CancellationToken.None, null);
+        string[] rows = subs.Readout.Trim().Split('\n');
+        Require(subs.ExitCode == 0 && rows.Length == 2 && rows[0].Contains("language=vie") &&
+            rows[0].Contains("default=0") && rows[1].Contains("language=eng") && rows[1].Contains("default=1"),
+            "Wrong subtitle count, languages or defaults: " + subs.Readout);
+        var extract = CaptionWorker.RunProcess(PlatformTools.Find(tools, "ffmpeg"), new[] {
+            "-v", "error", "-nostdin", "-i", video, "-map", "0:s:1", "-f", "srt", "-" },
+            Path.GetDirectoryName(video), CancellationToken.None, null);
+        Require(extract.ExitCode == 0 && extract.Readout.Contains(text), "Saved video contains the wrong English subtitle text.");
     }
 
     private static void CheckLocalTranslation(string directory)
@@ -149,6 +258,12 @@ internal static class CaptionSelectionTests
         Require(!result.MissingRequested && CaptionWorker.SourceLanguageCodes.Contains("es") &&
             File.ReadAllText(Path.Combine(whisper, "last-args.txt")).Contains("--language es"),
             "A language chosen by the user should override the container tag.");
+        File.Delete(english);
+        File.WriteAllText(Path.Combine(directory, "streams.json"), "{\"streams\":[{\"index\":1,\"codec_type\":\"audio\",\"tags\":{\"language\":\"eng\"}}]}");
+        File.WriteAllText(Path.Combine(directory, "metadata.json"), "{\"language\":\"vi\",\"subtitles\":{},\"automatic_captions\":{}}");
+        result = Captions(directory, video, CaptionMode.English);
+        Require(!result.MissingRequested && File.ReadAllText(Path.Combine(whisper, "last-args.txt")).Contains("--language auto"),
+            "A misleading English container label on Vietnamese dialogue should allow language detection.");
     }
 
     private static CaptionResult Captions(string directory, string video, CaptionMode mode)
@@ -198,8 +313,16 @@ internal static class CaptionSelectionTests
             return 1;
         string tags = args[index + 1];
         File.AppendAllText(Path.Combine(directory, "requests.txt"), tags + Environment.NewLine);
+        if (File.Exists(Path.Combine(directory, "rate-limit")))
+        {
+            Console.Error.WriteLine("Unable to download subtitles: HTTP Error 429: Too Many Requests");
+            return 1;
+        }
         foreach (string tag in tags.Split(','))
+        {
+            if (tag == "en" && File.Exists(Path.Combine(directory, "skip-manual-en")) && !args.Contains("--no-write-subs")) continue;
             File.WriteAllText("caption." + tag + ".srt", Cue + tag);
+        }
         return 0;
     }
 }

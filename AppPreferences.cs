@@ -7,6 +7,14 @@ using System.Web.Script.Serialization;
 
 namespace CustomYouTubeDownloader
 {
+    internal enum SourceAudioChoice
+    {
+        Default,
+        EnglishAndOriginal,
+        EnglishOnly,
+        ChineseOnly
+    }
+
     internal sealed class AppPreferences
     {
         private const string SettingsName = "settings.json";
@@ -22,12 +30,15 @@ namespace CustomYouTubeDownloader
         public int Quality;
         public int Format;
         public int Captions;
+        public bool IncludeSourceEnglishAudio = true;
+        public bool EnglishAudioOnly;
+        public bool PreferChineseAudio;
         public bool EnglishAudio;
         public NarrationStyle AudioStyle;
         public int ParallelDownloads = DefaultParallelDownloads;
 
         internal const int DefaultParallelDownloads = 3;
-        internal const int MaxParallelDownloads = 4;
+        internal const int MaxParallelDownloads = 20;
 
         internal static string DefaultFolder
         {
@@ -42,7 +53,7 @@ namespace CustomYouTubeDownloader
             settingsDirectory = directory;
             Folder = DefaultFolder;
             CountryCode = "GH";
-            Captions = 1;
+            Captions = (int)CaptionMode.OriginalAndEnglish;
         }
 
         public static AppPreferences Load()
@@ -74,8 +85,13 @@ namespace CustomYouTubeDownloader
                 preferences.CountryCode = NormalizeCountry(TextValue(values, "country"));
                 preferences.Quality = ReadIndex(values, "quality", 5, 0);
                 preferences.Format = ReadIndex(values, "format", 2, 0);
-                preferences.Captions = ReadIndex(values, "captions", 4, 1);
-                preferences.AudioStyle = (NarrationStyle)ReadIndex(values, "audioStyle", 3, (int)NarrationStyle.Faithful);
+                preferences.Captions = ReadIndex(values, "captions", 4, preferences.Captions);
+                object sourceAudio;
+                if (values.TryGetValue("includeSourceEnglishAudio", out sourceAudio) && sourceAudio is bool)
+                    preferences.IncludeSourceEnglishAudio = (bool)sourceAudio;
+                preferences.EnglishAudioOnly = values.TryGetValue("englishAudioOnly", out sourceAudio) && sourceAudio is bool && (bool)sourceAudio;
+                preferences.PreferChineseAudio = values.TryGetValue("preferChineseAudio", out sourceAudio) && sourceAudio is bool && (bool)sourceAudio;
+                preferences.AudioStyle = (NarrationStyle)ReadIndex(values, "audioStyle", 4, (int)NarrationStyle.Faithful);
                 object englishAudio;
                 preferences.EnglishAudio = values.TryGetValue("englishAudio", out englishAudio) &&
                     englishAudio is bool && (bool)englishAudio;
@@ -99,9 +115,12 @@ namespace CustomYouTubeDownloader
                         { "country", NormalizeCountry(CountryCode) },
                         { "quality", ValidIndex(Quality, 5, 0) },
                         { "format", ValidIndex(Format, 2, 0) },
-                        { "captions", ValidIndex(Captions, 4, 1) },
+                        { "captions", ValidIndex(Captions, 4, (int)CaptionMode.OriginalAndEnglish) },
+                        { "includeSourceEnglishAudio", IncludeSourceEnglishAudio },
+                        { "englishAudioOnly", EnglishAudioOnly },
+                        { "preferChineseAudio", PreferChineseAudio },
                         { "englishAudio", EnglishAudio },
-                        { "audioStyle", ValidIndex((int)AudioStyle, 3, (int)NarrationStyle.Faithful) },
+                        { "audioStyle", ValidIndex((int)AudioStyle, 4, (int)NarrationStyle.Faithful) },
                         { "parallelDownloads", ValidParallelDownloads(ParallelDownloads) }
                     };
                     Directory.CreateDirectory(settingsDirectory);
@@ -146,7 +165,8 @@ namespace CustomYouTubeDownloader
                 if (values == null || (!values.ContainsKey("folder") && !values.ContainsKey("country") &&
                     !values.ContainsKey("quality") && !values.ContainsKey("format") && !values.ContainsKey("captions") &&
                     !values.ContainsKey("englishAudio") && !values.ContainsKey("audioStyle") &&
-                    !values.ContainsKey("parallelDownloads")))
+                    !values.ContainsKey("parallelDownloads") && !values.ContainsKey("includeSourceEnglishAudio") &&
+                    !values.ContainsKey("englishAudioOnly") && !values.ContainsKey("preferChineseAudio")))
                     return null;
                 return values;
             }

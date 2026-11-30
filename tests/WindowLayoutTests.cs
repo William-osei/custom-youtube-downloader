@@ -31,6 +31,7 @@ internal static partial class WindowLayoutTests
                     try
                     {
                         await CheckWindow(form);
+                        await CheckMaximumDownloads(form.GetType().Assembly);
                         await CheckDownloadQueue(form, args[1]);
                     }
                     catch (Exception ex) { failure = ex; }
@@ -78,17 +79,34 @@ internal static partial class WindowLayoutTests
         Require(tabs.SelectedIndex == 0 && NavigationButton(form, 0).AccessibleDescription == "Current workspace",
             "The initial Download workspace is missing its selection indicator.");
         var linkBox = Descendants(tabs.SelectedTab).OfType<TextBox>().Single(control => control.Multiline);
-        var audio = Descendants(tabs.SelectedTab).OfType<CheckBox>().Single(c => c.AccessibleName == "Add English audio");
+        var audio = Descendants(tabs.SelectedTab).OfType<CheckBox>().Single(c => c.AccessibleName == "Generate synthetic English narration");
+        var sourceAudio = Descendants(tabs.SelectedTab).OfType<ComboBox>().Single(c => c.AccessibleName == "Source audio");
+        var captions = Descendants(tabs.SelectedTab).OfType<ComboBox>().Single(c => c.AccessibleName == "Subtitles");
+        var preset = Descendants(tabs.SelectedTab).OfType<Button>().Single(b => b.Text == "Use English tracks");
+        var castPreset = Descendants(tabs.SelectedTab).OfType<Button>().Single(b => b.Text == "Use character voices");
         var style = Descendants(tabs.SelectedTab).OfType<ComboBox>().Single(c => c.AccessibleName == "English narration style");
         var concurrency = Descendants(tabs.SelectedTab).OfType<NumericUpDown>()
             .Single(c => c.AccessibleName == "Simultaneous downloads");
-        Require(!audio.Checked && concurrency.Minimum == 1 && concurrency.Maximum == 4 && concurrency.Value == 3,
-            "A fresh profile should use original audio and three parallel downloads.");
+        Require((string)sourceAudio.SelectedItem == "English + original" && captions.SelectedIndex == 3 && !audio.Checked &&
+            concurrency.Minimum == 1 && concurrency.Maximum == 20 && concurrency.Value == 3,
+            "A fresh profile should include original and English subtitles, available YouTube English audio and three parallel downloads.");
         Require(!style.Enabled && style.SelectedIndex == 0 && style.Items.Cast<string>().SequenceEqual(
-            new[] { "Faithful translation", "Serious storyteller", "Sarcastic storyteller" }), "Unexpected narration choices.");
+            new[] { "Faithful translation", "Serious storyteller", "Sarcastic storyteller", "Character voices" }), "Unexpected narration choices.");
         audio.Checked = true;
         Require(style.Enabled && style.TabStop, "Enabling English audio did not enable keyboard style selection.");
-        audio.Checked = false;
+        sourceAudio.SelectedIndex = 0;
+        captions.SelectedIndex = 0;
+        preset.PerformClick();
+        Require((string)sourceAudio.SelectedItem == "English only" && captions.SelectedIndex == 2 && !audio.Checked && !style.Enabled,
+            "The English tracks preset should choose English-only audio and subtitles and turn off synthetic narration.");
+        castPreset.PerformClick();
+        Require((string)sourceAudio.SelectedItem == "English + original" && captions.SelectedIndex == 2 && audio.Checked &&
+            style.Enabled && (string)style.SelectedItem == "Character voices", "The character voice preset should enable the English-only cast output.");
+        sourceAudio.SelectedIndex = 3;
+        Require((string)sourceAudio.SelectedItem == "Chinese only" && captions.SelectedIndex == 2 && !audio.Checked,
+            "Choosing Chinese source audio should select English subtitles without synthetic narration.");
+        sourceAudio.SelectedIndex = 1;
+        style.SelectedIndex = 0;
 
         form.Size = form.MinimumSize;
         await Task.Yield();

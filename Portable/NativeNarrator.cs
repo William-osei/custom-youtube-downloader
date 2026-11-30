@@ -11,7 +11,7 @@ namespace CustomYouTubeDownloader
 {
     internal sealed class NativeNarrator
     {
-        private readonly string ffmpeg, synthesizer, stage, voice;
+        private readonly string ffmpeg, synthesizer, stage, voice, lower, higher;
         private readonly bool mac = OperatingSystem.IsMacOS();
 
         internal NativeNarrator(string tools, string stage, CancellationToken token)
@@ -31,10 +31,14 @@ namespace CustomYouTubeDownloader
                     throw new InvalidOperationException("Add an English system voice in macOS Accessibility settings to create English narration.");
                 string[] preferred = { "Samantha", "Alex", "Daniel", "Karen", "Moira" };
                 voice = preferred.FirstOrDefault(wanted => names.Contains(wanted, StringComparer.Ordinal)) ?? names[0];
+                lower = new[] { "Alex", "Daniel", "Tom", "Fred", "Ralph", "Oliver", "Aaron", "Gordon" }
+                    .FirstOrDefault(wanted => names.Contains(wanted, StringComparer.Ordinal));
+                higher = new[] { "Samantha", "Karen", "Moira", "Victoria", "Tessa", "Fiona", "Ava", "Serena" }
+                    .FirstOrDefault(wanted => names.Contains(wanted, StringComparer.Ordinal));
             }
         }
 
-        internal byte[] Speak(string text, int rate, int pitch, CancellationToken token)
+        internal byte[] Speak(string text, int rate, int pitch, CancellationToken token, CharacterVoice character = CharacterVoice.Auto)
         {
             string script = Path.Combine(stage, "utterance.txt");
             string audio = Path.Combine(stage, mac ? "utterance.aiff" : "utterance.wav");
@@ -45,8 +49,19 @@ namespace CustomYouTubeDownloader
                 // Both system synthesizers recognize doubled brackets as inline control sequences.
                 File.WriteAllText(script, text.Replace("[[", "[ [").Replace("]]", "] ]"), new UTF8Encoding(false));
                 string wordsPerMinute = Math.Round(170 * Math.Pow(1.12, rate)).ToString(CultureInfo.InvariantCulture);
-                var arguments = mac ? new[] { "-v", voice, "-r", wordsPerMinute, "-o", audio, "-f", script } :
-                    new[] { "-v", "en", "-s", wordsPerMinute, "-p", (50 + pitch).ToString(CultureInfo.InvariantCulture),
+                string selected = mac ? voice : "en";
+                if (character == CharacterVoice.Lower)
+                {
+                    selected = mac ? lower ?? voice : "en+m3";
+                    if (mac && lower == null) pitch -= 15;
+                }
+                else if (character == CharacterVoice.Higher)
+                {
+                    selected = mac ? higher ?? voice : "en+f3";
+                    if (mac && higher == null) pitch += 15;
+                }
+                var arguments = mac ? new[] { "-v", selected, "-r", wordsPerMinute, "-o", audio, "-f", script } :
+                    new[] { "-v", selected, "-s", wordsPerMinute, "-p", (50 + pitch).ToString(CultureInfo.InvariantCulture),
                         "-b", "1", "-w", audio, "-f", script };
                 var spoken = CaptionWorker.RunProcess(synthesizer, arguments, stage, token, null);
                 if (spoken.ExitCode != 0 || !File.Exists(audio))

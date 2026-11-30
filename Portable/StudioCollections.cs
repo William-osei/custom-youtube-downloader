@@ -87,15 +87,18 @@ internal sealed partial class StudioWindow
         reveal = ActionButton("Open folder", () => OpenPath(Path.GetDirectoryName(((LibraryVideo)library.SelectedItem).FilePath)));
         subtitles = TaskButton("Generate English subtitles", async (token, updates) => {
             var item = (LibraryVideo)library.SelectedItem;
-            var result = await CaptionWorker.RunAsync(tools, null, item.FilePath, CaptionMode.English, u => updates.Report(u.Message), token);
+            var result = await CaptionWorker.RunAsync(tools, history.SourceUrlForFile(item.FilePath),
+                item.FilePath, CaptionMode.English, u => updates.Report(u.Message), token, saveForPlayback: true);
             return result.Message;
         });
         narrate = TaskButton("Create English audio", async (token, updates) => {
             var item = (LibraryVideo)library.SelectedItem;
             var voice = (NarrationStyle)libraryStyle.SelectedIndex;
-            string result = await EnglishDubWorker.RunAsync(tools, null, item.FilePath, voice, u => updates.Report(u.Message), token);
-            return "English audio saved · " + Path.GetFileName(result);
+            string result = await EnglishDubWorker.RunAsync(tools, history.SourceUrlForFile(item.FilePath),
+                item.FilePath, voice, u => updates.Report(u.Message), token);
+            return (voice == NarrationStyle.Cast ? "English-only copy saved · " : "English audio saved · ") + Path.GetFileName(result);
         });
+        AutomationProperties.SetHelpText(libraryStyle, "Choose Character voices to create a copy with English-only audio and subtitles.");
         review = ActionButton("Edit English text", async () => {
             var item = (LibraryVideo)library.SelectedItem;
             try { await PortableTranscriptEditor.ShowAsync(this, item.FilePath, tools); }

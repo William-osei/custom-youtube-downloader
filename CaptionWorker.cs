@@ -30,6 +30,7 @@ namespace CustomYouTubeDownloader
 
     internal static class CaptionWorker
     {
+        private const string YouTubeRateLimit = "YouTube temporarily limited subtitle downloads (HTTP 429).";
         private static readonly Regex TrackTag = new Regex(
             @"\A[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,12}){0,5}\z", RegexOptions.CultureInvariant);
         private static readonly Regex Cue = new Regex(
@@ -39,9 +40,9 @@ namespace CustomYouTubeDownloader
             @"progress\s*=\s*(\d{1,3})%", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         public static Task<CaptionResult> RunAsync(string toolsDirectory, string videoUrl, string videoFile,
-            CaptionMode mode, Action<DownloadProgress> progress, CancellationToken token)
+            CaptionMode mode, Action<DownloadProgress> progress, CancellationToken token, bool saveForPlayback = false)
         {
-            return Task.Run(() => Run(Path.GetFullPath(toolsDirectory), videoUrl, videoFile, mode, progress, token), token);
+            return Task.Run(() => Run(Path.GetFullPath(toolsDirectory), videoUrl, videoFile, mode, progress, token, saveForPlayback), token);
         }
 
         // Only the explicit editor action regenerates a valid transcript. A normal download reuses it.
@@ -86,13 +87,15 @@ namespace CustomYouTubeDownloader
         private static string FileDigest(string path)
         {
             if (!File.Exists(path)) return null;
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("The subtitle file is a link. Select a regular subtitle file.");
             using (var file = File.OpenRead(path))
             using (var sha = SHA256.Create())
                 return Convert.ToBase64String(sha.ComputeHash(file));
         }
 
         private static CaptionResult Run(string tools, string videoUrl, string videoFile, CaptionMode mode,
-            Action<DownloadProgress> progress, CancellationToken token)
+            Action<DownloadProgress> progress, CancellationToken token, bool saveForPlayback)
         {
             if (mode == CaptionMode.None)
                 return new CaptionResult { Message = "" };
@@ -114,20 +117,20 @@ namespace CustomYouTubeDownloader
             string sourceLanguage = null;
             string translatedYouTubeTrack = null;
             MediaTrack[] streams = null;
-            var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var files = new HashSet<string>(PlatformTools.PathComparer);
             var issues = new List<string>();
             if (englishReady)
                 files.Add(englishPath);
 
             token.ThrowIfCancellationRequested();
-            if (englishReady && !wantOriginal)
+            if (englishReady && !wantOriginal && !saveForPlayback)
                 return new CaptionResult { Count = 1, Message = "English subtitles are ready." };
 
             string stage = Path.Combine(Path.GetTempPath(), "cyd-captions-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(stage);
             try
             {
-                if (!String.IsNullOrWhiteSpace(videoUrl))
+                if ((!englishReady || wantOriginal) && !String.IsNullOrWhiteSpace(videoUrl))
                 {
                     try
                     {
@@ -153,7 +156,7 @@ namespace CustomYouTubeDownloader
                             }
                         }
                         string englishTag = wantEnglish && !englishReady ? ChooseEnglish(tracks) : null;
-                        if (englishTag != null && !tracks.Manual.Contains(englishTag))
+                        if (!saveForPlayback && englishTag != null && !tracks.Manual.Contains(englishTag))
                         {
                             streams = ReadMediaTracks(tools, video.FullName, token);
                             if (SaveEmbeddedEnglish(tools, streams, video.FullName, stage, englishPath, token))
@@ -168,13 +171,30 @@ namespace CustomYouTubeDownloader
 
                         var requests = new[] { originalTag, englishTag }.Where(tag => tag != null)
                             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                        var sourceFiles = FetchTracks(tools, node, source, stage, requests, progress, token);
+                        var sourceFiles = FetchTracks(tools, node, source, stage, requests, issues, progress, token);
+                        if (englishTag != null && !sourceFiles.ContainsKey(englishTag) && !issues.Contains(YouTubeRateLimit))
+                        {
+                            // A listed track can be empty or fail while a regional or automatic one is usable.
+                            foreach (string alternative in EnglishTags(tracks).Where(tag => tag != englishTag ||
+                                (tracks.Manual.Contains(tag) && tracks.Auto.Contains(tag))).Take(3))
+                            {
+                                var retry = FetchTracks(tools, node, source, stage, new[] { alternative }, issues, progress, token,
+                                    onlyAutomatic: alternative == englishTag);
+                                if (issues.Contains(YouTubeRateLimit) && !retry.ContainsKey(alternative)) break;
+                                if (!retry.ContainsKey(alternative)) continue;
+                                sourceFiles[alternative] = retry[alternative];
+                                if (originalTag == englishTag) originalTag = alternative;
+                                englishTag = alternative;
+                                requests = new[] { originalTag, englishTag }.Where(tag => tag != null).Distinct().ToArray();
+                                break;
+                            }
+                        }
                         foreach (var tag in requests)
                         {
                             string staged;
                             if (!sourceFiles.TryGetValue(tag, out staged))
                                 continue;
-                            if (tag == englishTag && tag != originalTag && !tracks.Manual.Contains(tag) &&
+                            if (!saveForPlayback && tag == englishTag && tag != originalTag && !tracks.Manual.Contains(tag) &&
                                 !tag.EndsWith("-orig", StringComparison.OrdinalIgnoreCase) && !IsEnglish(tracks.Language) &&
                                 PlatformTools.EnhancedModel(tools))
                             {
@@ -270,8 +290,21 @@ namespace CustomYouTubeDownloader
             bool missingRequested = (wantOriginal && !originalReady) || (wantEnglish && !englishReady);
             if (missingRequested)
             {
-                if (issues.Count > 0)
-                    message.Add(issues[issues.Count - 1]);
+                message.AddRange(issues.Distinct());
+            }
+            if (saveForPlayback && files.Count != 0)
+            {
+                try
+                {
+                    EmbedForPlayback(tools, video, files, wantEnglish && englishReady, progress, token);
+                    message.Add("Select the subtitle track in your player. The SRT is also saved beside the video.");
+                }
+                catch (Exception ex)
+                {
+                    if (!IsExpectedFailure(ex)) throw;
+                    missingRequested = true;
+                    message.Add("Subtitles saved as SRT beside the video. Embedding failed. " + ex.Message);
+                }
             }
             return new CaptionResult {
                 Count = files.Count, Message = String.Join(" ", message.ToArray()), MissingRequested = missingRequested
@@ -331,12 +364,17 @@ namespace CustomYouTubeDownloader
             return new List<string>();
         }
 
+        private static IEnumerable<string> EnglishTags(CaptionTracks tracks)
+        {
+            var manual = tracks.Manual.Where(IsEnglish).OrderByDescending(tag => tag.Equals("en", StringComparison.OrdinalIgnoreCase));
+            var automatic = tracks.Auto.Where(IsEnglish).OrderByDescending(tag => tag.EndsWith("-orig", StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(tag => tag.Equals("en", StringComparison.OrdinalIgnoreCase));
+            return manual.Concat(automatic).Distinct(StringComparer.OrdinalIgnoreCase);
+        }
+
         private static string ChooseEnglish(CaptionTracks tracks)
         {
-            return Exact(tracks.Manual, "en") ?? tracks.Manual.FirstOrDefault(IsEnglish) ??
-                Exact(tracks.Auto, "en-orig") ??
-                tracks.Auto.FirstOrDefault(tag => IsEnglish(tag) && tag.EndsWith("-orig", StringComparison.OrdinalIgnoreCase)) ??
-                Exact(tracks.Auto, "en") ?? tracks.Auto.FirstOrDefault(IsEnglish);
+            return EnglishTags(tracks).FirstOrDefault();
         }
 
         private static string ChooseOriginal(CaptionTracks tracks)
@@ -382,7 +420,7 @@ namespace CustomYouTubeDownloader
         }
 
         private static Dictionary<string, string> FetchTracks(string tools, string node, string source, string stage,
-            string[] tags, Action<DownloadProgress> progress, CancellationToken token)
+            string[] tags, List<string> issues, Action<DownloadProgress> progress, CancellationToken token, bool onlyAutomatic = false)
         {
             var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (tags.Length == 0)
@@ -390,12 +428,21 @@ namespace CustomYouTubeDownloader
 
             var args = YouTubeArguments(node);
             args.AddRange(new[] {
-                "--ignore-errors", "--write-subs", "--write-auto-subs", "--sub-langs", String.Join(",", tags),
+                "--ignore-errors", onlyAutomatic ? "--no-write-subs" : "--write-subs", "--write-auto-subs",
+                "--force-overwrites", "--sub-langs", String.Join(",", tags),
                 "--sub-format", "vtt/srt/best", "--ffmpeg-location", PlatformTools.FfmpegLocation(tools), "--convert-subs", "srt",
                 "--output", Path.Combine(stage, "caption.%(ext)s"), "--", source
             });
             Report(progress, "Saving available subtitle tracks…", null);
-            var result = RunProcess(PlatformTools.Find(tools, "yt-dlp"), args, stage, token, null);
+            bool limited = false;
+            var result = RunProcess(PlatformTools.Find(tools, "yt-dlp"), args, stage, token, line => {
+                if (line.IndexOf("HTTP Error 429", StringComparison.OrdinalIgnoreCase) >= 0) limited = true;
+            });
+            if (limited && !issues.Contains(YouTubeRateLimit))
+            {
+                issues.Add(YouTubeRateLimit);
+                Report(progress, YouTubeRateLimit, null);
+            }
             foreach (string tag in tags)
             {
                 string file = Path.Combine(stage, "caption." + tag + ".srt");
@@ -403,7 +450,7 @@ namespace CustomYouTubeDownloader
                     files.Add(tag, file);
             }
             if (files.Count == 0 && result.ExitCode != 0)
-                throw new InvalidOperationException("YouTube did not deliver those subtitle tracks.");
+                Report(progress, "YouTube did not deliver the requested subtitle track.", null);
             return files;
         }
 
@@ -416,7 +463,12 @@ namespace CustomYouTubeDownloader
             };
         }
 
-        private sealed class MediaTracks { public MediaTrack[] streams { get; set; } }
+        private sealed class MediaTracks
+        {
+            public MediaTrack[] streams { get; set; }
+            public MediaFormat format { get; set; }
+        }
+        private sealed class MediaFormat { public Dictionary<string, string> tags { get; set; } }
 
         private sealed class MediaTrack
         {
@@ -452,18 +504,27 @@ namespace CustomYouTubeDownloader
 
         private static MediaTrack[] ReadMediaTracks(string tools, string file, CancellationToken token)
         {
+            var media = ReadMediaInfo(tools, file, token);
+            return media == null ? new MediaTrack[0] : media.streams;
+        }
+
+        private static MediaTracks ReadMediaInfo(string tools, string file, CancellationToken token, string container = null)
+        {
             string probe = PlatformTools.Find(tools, "ffprobe");
             if (File.Exists(probe))
             {
                 try
                 {
-                    var result = RunProcess(probe, new[] { "-v", "error", "-show_entries",
-                        "stream=index,codec_type,codec_name:stream_disposition:stream_tags=language,title,handler_name", "-of", "json", file
-                    }, tools, token, null);
+                    var args = new List<string> { "-v", "error" };
+                    if (container != null) args.AddRange(new[] { "-protocol_whitelist", "file", "-f", container });
+                    args.AddRange(new[] { "-show_entries",
+                        "stream=index,codec_type,codec_name:stream_disposition:stream_tags=language,title,handler_name:format_tags", "-of", "json", file
+                    });
+                    var result = RunProcess(probe, args, tools, token, null);
                     if (result.ExitCode == 0)
                     {
                         var media = new JavaScriptSerializer().Deserialize<MediaTracks>(result.Readout);
-                        if (media != null && media.streams != null) return media.streams;
+                        if (media != null && media.streams != null) return media;
                     }
                 }
                 catch (Exception ex)
@@ -471,7 +532,108 @@ namespace CustomYouTubeDownloader
                     if (!IsExpectedFailure(ex) && !(ex is ArgumentException)) throw;
                 }
             }
-            return new MediaTrack[0];
+            return null;
+        }
+
+        private sealed class PlaybackSubtitle
+        {
+            public readonly string Path, Language, Title, Digest, Marker;
+
+            public PlaybackSubtitle(string path)
+            {
+                Path = path;
+                string tag = System.IO.Path.GetExtension(System.IO.Path.GetFileNameWithoutExtension(path)).TrimStart('.');
+                if (!TrackTag.IsMatch(tag)) throw new InvalidOperationException("Invalid subtitle language tag.");
+                string code = tag.Split('-')[0];
+                var language = CultureInfo.GetCultures(CultureTypes.NeutralCultures).FirstOrDefault(c =>
+                    c.TwoLetterISOLanguageName == code || c.ThreeLetterISOLanguageName == code);
+                Language = language == null ? (code.Length == 3 ? code : "und") : language.ThreeLetterISOLanguageName;
+                Title = (language == null ? tag : language.EnglishName) + " (" + tag + ", Custom YouTube Downloader)";
+                Digest = FileDigest(path);
+                if (Digest == null) throw new IOException("The subtitle file is missing.");
+                Marker = "cyd_caption_" + tag.Replace('-', '_');
+            }
+
+            public bool Owns(MediaTrack stream)
+            {
+                return stream.codec_type == "subtitle" && (stream.Tag("title") == Title || stream.Tag("handler_name") == Title);
+            }
+
+            public bool Matches(MediaTracks media)
+            {
+                return media.format != null && media.format.tags != null &&
+                    media.format.tags.Any(t => t.Key.Equals(Marker, StringComparison.OrdinalIgnoreCase) && t.Value == Digest) &&
+                    media.streams.Any(Owns);
+            }
+        }
+
+        private static void EmbedForPlayback(string tools, FileInfo video, IEnumerable<string> paths,
+            bool englishDefault, Action<DownloadProgress> progress, CancellationToken token)
+        {
+            video.Refresh();
+            long length = video.Length;
+            DateTime modified = video.LastWriteTimeUtc;
+            bool mp4 = video.Extension.Equals(".mp4", StringComparison.OrdinalIgnoreCase);
+            if (!mp4 && !video.Extension.Equals(".mkv", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Choose an MP4 or MKV video to embed subtitles.");
+            if ((video.Attributes & (FileAttributes.ReparsePoint | FileAttributes.ReadOnly)) != 0)
+                throw new IOException("The video is linked or read-only.");
+            string demuxer = mp4 ? "mov" : "matroska";
+            var before = ReadMediaInfo(tools, video.FullName, token, demuxer);
+            if (before == null || !before.streams.Any(s => s.codec_type == "video"))
+                throw new IOException("Could not inspect the video before adding its subtitles.");
+            var subtitles = paths.OrderBy(p => p, StringComparer.Ordinal).Select(p => new PlaybackSubtitle(p)).ToList();
+            var english = subtitles.FirstOrDefault(s => s.Language == "eng");
+            if (englishDefault && english == null) throw new IOException("Could not identify the English subtitle.");
+            if (subtitles.All(s => s.Matches(before)) && (!englishDefault || before.streams.Any(s => english.Owns(s) && s.Has("default"))))
+                return;
+
+            // Leave all original streams, chapters and attachments in place. Only our previous
+            // copies of the requested subtitles are replaced when the sidecar text changes.
+            var retained = before.streams.Where(s => !subtitles.Any(t => t.Owns(s))).ToArray();
+            string pending = System.IO.Path.Combine(video.DirectoryName, ".cyd-" + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                Report(progress, "Adding selectable subtitles to the video…", null);
+                var args = new List<string> { "-nostdin", "-v", "error", "-n", "-protocol_whitelist", "file",
+                    "-f", demuxer, "-i", video.FullName };
+                foreach (var sub in subtitles) args.AddRange(new[] { "-f", "srt", "-i", sub.Path });
+                foreach (var stream in retained) args.AddRange(new[] { "-map", stream.Map });
+                for (int i = 0; i < subtitles.Count; i++)
+                    args.AddRange(new[] { "-map", (i + 1).ToString(CultureInfo.InvariantCulture) + ":s:0" });
+                args.AddRange(new[] { "-map_metadata", "0", "-map_chapters", "0", "-c", "copy" });
+                int existing = retained.Count(s => s.codec_type == "subtitle");
+                if (englishDefault)
+                    for (int i = 0; i < existing; i++)
+                        args.AddRange(new[] { "-disposition:s:" + i, "-default" });
+                for (int i = 0; i < subtitles.Count; i++)
+                {
+                    var sub = subtitles[i];
+                    string index = "s:" + (existing + i).ToString(CultureInfo.InvariantCulture);
+                    args.AddRange(new[] { "-c:" + index, mp4 ? "mov_text" : "srt",
+                        "-metadata:s:" + index, "language=" + sub.Language, "-metadata:s:" + index, "title=" + sub.Title,
+                        "-metadata:s:" + index, "handler_name=" + sub.Title, "-metadata", sub.Marker + "=" + sub.Digest,
+                        "-disposition:" + index, englishDefault && sub == english ? "default" : "0" });
+                }
+                if (mp4) args.AddRange(new[] { "-movflags", "use_metadata_tags" });
+                args.AddRange(new[] { "-f", mp4 ? "mp4" : "matroska", pending });
+                var mux = RunProcess(PlatformTools.Find(tools, "ffmpeg"), args, video.DirectoryName, token, null);
+                var after = mux.ExitCode == 0 ? ReadMediaInfo(tools, pending, token, demuxer) : null;
+                if (after == null || !subtitles.All(s => s.Matches(after)) ||
+                    !after.streams.Take(retained.Length).Select(s => s.codec_type + "/" + s.codec_name)
+                    .SequenceEqual(retained.Select(s => s.codec_type + "/" + s.codec_name)) ||
+                    after.streams.Length != retained.Length + subtitles.Count ||
+                    (englishDefault && !after.streams.Any(s => english.Owns(s) && s.Has("default"))))
+                    throw new IOException("Could not verify the new subtitle tracks.");
+                video.Refresh();
+                if (!video.Exists || (video.Attributes & (FileAttributes.ReparsePoint | FileAttributes.ReadOnly)) != 0 ||
+                    video.Length != length || video.LastWriteTimeUtc != modified ||
+                    subtitles.Any(s => FileDigest(s.Path) != s.Digest))
+                    throw new IOException("The video or its subtitles changed while the tracks were being added.");
+                token.ThrowIfCancellationRequested();
+                File.Replace(pending, video.FullName, null);
+            }
+            finally { TryDeleteFile(pending); }
         }
 
         private static MediaTrack SelectAudio(IEnumerable<MediaTrack> streams, string sourceLanguage = null)
@@ -570,8 +732,12 @@ namespace CustomYouTubeDownloader
             if (extracted.ExitCode != 0 || !File.Exists(audio) || new FileInfo(audio).Length <= 80)
                 throw new InvalidOperationException("The video’s audio could not be read for translation.");
 
-            string language = explicitLanguage ?? WhisperLanguage(track == null ? null : track.Tag("language")) ??
-                WhisperLanguage(sourceLanguage) ?? "auto";
+            string tagged = WhisperLanguage(track == null ? null : track.Tag("language"));
+            string original = WhisperLanguage(sourceLanguage);
+            // Some YouTube audio tracks are labelled English even though they contain the original
+            // dialogue. Let Whisper listen when the label is ambiguous or conflicts with the upload.
+            string language = explicitLanguage ?? (tagged == "en" || (tagged != null && original != null && tagged != original)
+                ? "auto" : tagged ?? original ?? "auto");
             string status = "Translating dialogue with " + Path.GetFileNameWithoutExtension(model) + "…";
             Report(progress, status, null);
             var translated = RunProcess(whisper, new[] {
@@ -673,6 +839,7 @@ namespace CustomYouTubeDownloader
                 return false;
             try
             {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return false;
                 using (var reader = new StreamReader(path, Encoding.UTF8, true))
                 {
                     var sample = new char[16384];

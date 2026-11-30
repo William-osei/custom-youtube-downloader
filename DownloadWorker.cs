@@ -1,13 +1,16 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 
 namespace CustomYouTubeDownloader
 {
@@ -20,11 +23,13 @@ namespace CustomYouTubeDownloader
     internal sealed class DownloadResult
     {
         public string FilePath;
+        public string SourceAudioNote;
     }
 
     internal static class DownloadWorker
     {
         private const string FileMarker = "CYD_FILE:";
+        private const string TracksMarker = "CYD_TRACKS:";
         private const string ProgressMarker = "CYD_PROGRESS:";
         private const string ProcessingMarker = "CYD_PROCESSING:";
         private static readonly Regex VideoIdPattern =
@@ -74,12 +79,25 @@ namespace CustomYouTubeDownloader
 
         public static Task<DownloadResult> RunAsync(string toolsDirectory, string url, string directory,
             int maxHeight, bool compatibleMp4, Action<DownloadProgress> progress, CancellationToken cancellation,
-            int playlistPosition = 0)
+            int playlistPosition = 0, bool includeSourceEnglishAudio = false, bool englishAudioOnly = false,
+            bool preferChineseAudio = false)
         {
             return Task.Run(() =>
             {
                 string videoUrl = NormalizeVideoUrl(url);
-                return Run(toolsDirectory, videoUrl, directory, maxHeight, compatibleMp4, progress, cancellation, playlistPosition);
+                string onlyLanguage = preferChineseAudio ? "Chinese" : englishAudioOnly ? "English" : null;
+                bool selectLanguage = includeSourceEnglishAudio || onlyLanguage != null;
+                try
+                {
+                    return Run(toolsDirectory, videoUrl, directory, maxHeight, compatibleMp4, progress, cancellation,
+                        playlistPosition, selectLanguage, false, onlyLanguage);
+                }
+                catch (RenditionUnavailableException)
+                {
+                    Report(progress, "Trying YouTube's alternate streaming formats…", null);
+                    return Run(toolsDirectory, videoUrl, directory, maxHeight, compatibleMp4, progress, cancellation,
+                        playlistPosition, selectLanguage, true, onlyLanguage);
+                }
             }, cancellation);
         }
 
@@ -98,8 +116,11 @@ namespace CustomYouTubeDownloader
             return found;
         }
 
+        private sealed class RenditionUnavailableException : IOException { }
+
         private static DownloadResult Run(string toolsDirectory, string url, string directory, int maxHeight,
-            bool compatibleMp4, Action<DownloadProgress> progress, CancellationToken cancellation, int playlistPosition)
+            bool compatibleMp4, Action<DownloadProgress> progress, CancellationToken cancellation, int playlistPosition,
+            bool includeSourceEnglishAudio, bool hls, string onlyLanguage)
         {
             cancellation.ThrowIfCancellationRequested();
             if (maxHeight < 0)
@@ -122,11 +143,13 @@ namespace CustomYouTubeDownloader
 
             string output = Directory.CreateDirectory(Path.GetFullPath(directory)).FullName;
             int titleLimit = Path.DirectorySeparatorChar == '/' ? 100 : Math.Min(100, 215 - output.Length - 40);
+            if (includeSourceEnglishAudio && Path.DirectorySeparatorChar != '/')
+                titleLimit = Math.Min(titleLimit, 215 - output.Length - 68);
             if (titleLimit < 20)
                 throw new ArgumentException("Choose a download folder with a shorter path.");
 
             string filePrefix = playlistPosition > 0 ? playlistPosition.ToString("D3", CultureInfo.InvariantCulture) + " - " : "";
-            var arguments = CreateArguments(url, output, toolPath, node, maxHeight, compatibleMp4, titleLimit, filePrefix);
+            var arguments = CreateArguments(url, output, toolPath, node, maxHeight, compatibleMp4, titleLimit, filePrefix, includeSourceEnglishAudio, hls, onlyLanguage);
             var process = new Process
             {
                 StartInfo = new ProcessStartInfo
@@ -145,7 +168,7 @@ namespace CustomYouTubeDownloader
             PlatformTools.SetArguments(process.StartInfo, arguments);
             var outputLines = new ConcurrentQueue<string>();
             var errors = new Queue<string>();
-            string filepath = null;
+            string filepath = null, trackSelection = null;
             int closedStreams = 0;
             process.OutputDataReceived += (sender, args) =>
             {
@@ -175,11 +198,17 @@ namespace CustomYouTubeDownloader
                     process.BeginErrorReadLine();
 
                     bool outputComplete = WaitForToolOutput(process, () => Volatile.Read(ref closedStreams) == 2,
-                        () => ReadOutput(outputLines, errors, progress, ref filepath), cancellation);
+                        () => ReadOutput(outputLines, errors, progress, ref filepath, ref trackSelection), cancellation);
                     if (process.ExitCode != 0)
                     {
                         string detail = errors.Count > 0 ? string.Join(Environment.NewLine, errors.ToArray()) :
                             "The downloader exited with code " + process.ExitCode.ToString(CultureInfo.InvariantCulture) + ".";
+                        if (!hls && includeSourceEnglishAudio && trackSelection != null &&
+                            Regex.IsMatch(detail, @"\b(?:HTTP (?:Error )?403|403 Forbidden)\b", RegexOptions.IgnoreCase))
+                            throw new RenditionUnavailableException();
+                        if (onlyLanguage != null && detail.IndexOf("Requested format is not available", StringComparison.OrdinalIgnoreCase) >= 0)
+                            throw new InvalidOperationException("YouTube did not offer " + onlyLanguage +
+                                " audio with the selected video settings. Choose a different source audio option or quality.");
                         throw new InvalidOperationException(detail);
                     }
                     if (!outputComplete)
@@ -214,11 +243,32 @@ namespace CustomYouTubeDownloader
             if (file.Length == 0)
                 throw new InvalidOperationException("The finished video is empty. Choose another folder and try again.");
 
-            return new DownloadResult { FilePath = resultPath };
+            string sourceAudioNote = includeSourceEnglishAudio
+                ? CheckSourceAudio(toolPath, resultPath, compatibleMp4, trackSelection, cancellation) : "";
+            if (onlyLanguage != null)
+            {
+                try
+                {
+                    var tracks = ProbeAudio(toolPath, resultPath, cancellation);
+                    var accepted = onlyLanguage == "Chinese" ? new[] { "zho", "chi", "cmn", "yue" } : new[] { "eng" };
+                    sourceAudioNote = tracks != null && tracks.Length == 1 && accepted.Contains(tracks[0].Language) &&
+                        (!compatibleMp4 || tracks[0].codec_name == "aac")
+                        ? "Only YouTube " + onlyLanguage + " audio saved."
+                        : "The saved file's " + onlyLanguage + " audio could not be verified.";
+                }
+                catch (Exception ex)
+                {
+                    if (!(ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException ||
+                        ex is InvalidOperationException || ex is System.ComponentModel.Win32Exception)) throw;
+                    sourceAudioNote = "The saved file's " + onlyLanguage + " audio could not be verified.";
+                }
+            }
+            return new DownloadResult { FilePath = resultPath, SourceAudioNote = sourceAudioNote };
         }
 
         private static List<string> CreateArguments(string url, string output, string toolsDirectory,
-            string node, int maxHeight, bool compatibleMp4, int titleLimit, string filePrefix)
+            string node, int maxHeight, bool compatibleMp4, int titleLimit, string filePrefix, bool includeSourceEnglishAudio,
+            bool hls, string onlyLanguage)
         {
             string heightFilter = maxHeight == 0 ? "" :
                 "[height<=" + maxHeight.ToString(CultureInfo.InvariantCulture) + "]";
@@ -226,6 +276,12 @@ namespace CustomYouTubeDownloader
                 ? "bv[ext=mp4][vcodec^=avc1]" + heightFilter + "+ba[ext=m4a][acodec^=mp4a]" +
                     "/b[ext=mp4][vcodec^=avc1][acodec^=mp4a]" + heightFilter
                 : "bv" + heightFilter + "+ba/b" + heightFilter;
+            if (includeSourceEnglishAudio)
+                format = SourceAudioFormat(heightFilter, compatibleMp4, hls, onlyLanguage);
+            // Separate enhanced downloads from existing single-track files. If YouTube later
+            // exposes another language, its track selection also gets its own output path.
+            string trackLabel = onlyLanguage != null ? " [YT " + onlyLanguage + " only]" :
+                includeSourceEnglishAudio ? " [YT %(language|und).20B]" : "";
 
             var args = new List<string>
             {
@@ -238,7 +294,7 @@ namespace CustomYouTubeDownloader
                 "--ffmpeg-location", PlatformTools.FfmpegLocation(toolsDirectory),
                 "--paths", output,
                 "--output", filePrefix + "%(title)." + titleLimit.ToString(CultureInfo.InvariantCulture) +
-                    "B [%(id)s] [%(height|unknown)sp].%(ext)s",
+                    "B" + trackLabel + " [%(id)s] [%(height|unknown)sp].%(ext)s",
                 "--format", format,
                 "--merge-output-format", compatibleMp4 ? "mp4" : "mkv",
                 "--remux-video", compatibleMp4 ? "mp4" : "mkv",
@@ -246,10 +302,168 @@ namespace CustomYouTubeDownloader
                 "--progress-template", "download:" + ProgressMarker +
                     "%(progress.status)s|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
                 "--progress-template", "postprocess:" + ProcessingMarker + "%(progress.status)s",
-                "--print", "after_move:" + FileMarker + "%(filepath)s",
-                "--", url
+                "--print", "after_move:" + FileMarker + "%(filepath)s"
             };
+            if (includeSourceEnglishAudio)
+                args.AddRange(new[] { "--audio-multistreams", "--print", "before_dl:" + TracksMarker +
+                    "%(requested_formats.:.{acodec,language,language_preference})j|%(.{acodec,language,language_preference})j" });
+            if (hls) args.AddRange(new[] { "--downloader", "m3u8:ffmpeg", "--no-continue" });
+            args.AddRange(new[] { "--", url });
             return args;
+        }
+
+        private static string SourceAudioFormat(string heightFilter, bool mp4, bool hls, string onlyLanguage)
+        {
+            string protocol = hls ? "[protocol^=m3u8]" : "";
+            string video = "bv" + protocol + (mp4 ? "[ext=mp4][vcodec^=avc1]" : "") + heightFilter;
+            string combined = "b" + protocol + (mp4 ? "[ext=mp4][vcodec^=avc1][acodec^=mp4a]" : "") + heightFilter;
+            const string english = "[language^=en]";
+            const string regular = "[language!$=?-desc][format_note!~=?'(?i)descript']";
+            const string other = "[language!^=en]";
+            const string original = "[language_preference>=10]";
+            const string preferred = "[language_preference>=5]";
+            // Prefer AAC for compatible MP4. Some videos only expose the English audio as Opus.
+            Func<string, string> audio = filter => mp4
+                ? "(ba" + protocol + "[ext=m4a][acodec^=mp4a]" + filter + "/ba" + protocol + filter + ")"
+                : "ba" + protocol + filter;
+            if (onlyLanguage != null)
+            {
+                string preferredLanguage = onlyLanguage == "Chinese" ? "[language~='(?i)^(zh|cmn|yue)([-_]|$)']" : english;
+                return video + "+" + audio(preferredLanguage + regular) + "/" + combined + preferredLanguage + regular;
+            }
+            string englishAudio = "(" + audio(english + regular) + "/" + audio(english) + ")";
+            string otherAudio = "(" + audio(other + regular + original) + "/" + audio(other + regular + preferred) + ")";
+            string ordinary = "(" + audio(regular) + "/" + audio("") + ")";
+            // Some uploads expose only pre-merged video. Retain its own audio when adding
+            // an English-only stream. Keep original English as one track even on multilingual videos.
+            string adaptive = video + "+(" + audio(english + regular + original) + "/" +
+                englishAudio + "+" + otherAudio + "/" + englishAudio + "/" + ordinary + ")";
+            return adaptive + "/" + combined + english + regular + "/" + combined + other + "+" + englishAudio +
+                "/" + combined + "[language!^=?en]+" + englishAudio + "/" + combined + english + "/" + combined;
+        }
+
+        private sealed class SelectedFormat
+        {
+            public string language { get; set; }
+            public string acodec { get; set; }
+            public int? language_preference { get; set; }
+        }
+
+        private static SelectedFormat[] SelectedAudio(string record)
+        {
+            if (string.IsNullOrEmpty(record)) return new SelectedFormat[0];
+            string[] fields = record.Split('|');
+            if (fields.Length != 2) return new SelectedFormat[0];
+            var json = new JavaScriptSerializer();
+            var formats = fields[0].StartsWith("[", StringComparison.Ordinal) ? json.Deserialize<SelectedFormat[]>(fields[0]) : null;
+            if (formats == null || formats.Length == 0) formats = new[] { json.Deserialize<SelectedFormat>(fields[1]) };
+            return formats.Where(f => f != null && f.acodec != "none").ToArray();
+        }
+
+        // MP4 stores three-letter ISO 639 codes. YouTube may supply regional tags such as en-US.
+        private static string LanguageCode(string tag)
+        {
+            if (string.IsNullOrEmpty(tag)) return null;
+            string code = tag.Split('-', '_')[0].ToLowerInvariant();
+            if (code == "und") return null;
+            if (Regex.IsMatch(code, "^[a-z]{3}$")) return code;
+            if (!Regex.IsMatch(code, "^[a-z]{2}$")) return null;
+            try { return CultureInfo.GetCultureInfo(code).ThreeLetterISOLanguageName; }
+            catch (CultureNotFoundException) { return null; }
+        }
+
+        private sealed class AudioProbe { public AudioStream[] streams { get; set; } }
+        private sealed class AudioStream
+        {
+            public string codec_name { get; set; }
+            public Dictionary<string, string> tags { get; set; }
+            public Dictionary<string, int> disposition { get; set; }
+            public string Tag(string name)
+            {
+                string value;
+                return tags != null && tags.TryGetValue(name, out value) ? value : null;
+            }
+            public string Language { get { return LanguageCode(Tag("language")); } }
+        }
+
+        private static AudioStream[] ProbeAudio(string tools, string path, CancellationToken token)
+        {
+            var result = CaptionWorker.RunProcess(PlatformTools.Find(tools, "ffprobe"), new[] { "-v", "error",
+                "-select_streams", "a", "-show_entries", "stream=codec_name:stream_tags=language,title,handler_name:stream_disposition=default", "-of", "json", path },
+                tools, token, null);
+            if (result.ExitCode != 0) return null;
+            var data = new JavaScriptSerializer().Deserialize<AudioProbe>(result.Readout);
+            return data == null ? null : data.streams;
+        }
+
+        private static string CheckSourceAudio(string tools, string path, bool mp4, string selection, CancellationToken token)
+        {
+            try { return PrepareSourceAudio(tools, path, mp4, selection, token); }
+            catch (Exception ex)
+            {
+                if (!(ex is IOException || ex is UnauthorizedAccessException || ex is Win32Exception ||
+                    ex is ArgumentException || ex is InvalidOperationException || ex is NotSupportedException)) throw;
+                return "Video saved. Could not finish checking its audio tracks. " + ex.Message;
+            }
+        }
+
+        private static string PrepareSourceAudio(string tools, string path, bool mp4, string selection, CancellationToken token)
+        {
+            var tracks = ProbeAudio(tools, path, token);
+            if (tracks == null || tracks.Length == 0) return "Could not verify the saved audio tracks.";
+            var formats = SelectedAudio(selection);
+            var edits = new List<string>();
+            var languages = tracks.Select(track => track.Language).ToArray();
+            for (int i = 0; i < tracks.Length; i++)
+            {
+                string index = i.ToString(CultureInfo.InvariantCulture);
+                if (mp4 && tracks[i].codec_name != "aac")
+                    edits.AddRange(new[] { "-c:a:" + index, "aac", "-b:a:" + index, "192k" });
+                // Map source metadata only when every selected audio stream reached the file.
+                if (formats.Length != tracks.Length) continue;
+                var format = formats[i];
+                string language = LanguageCode(format.language);
+                if (language != null && tracks[i].Language != language)
+                {
+                    languages[i] = language;
+                    edits.AddRange(new[] { "-metadata:s:a:" + index, "language=" + language });
+                }
+                if (tracks.Length > 1 && format.language_preference >= 10 &&
+                    tracks[i].Tag("title") != "Original audio" && tracks[i].Tag("handler_name") != "Original audio")
+                    edits.AddRange(new[] { "-metadata:s:a:" + index, "title=Original audio",
+                        "-metadata:s:a:" + index, "handler_name=Original audio" });
+            }
+            int english = Array.IndexOf(languages, "eng");
+            if (english >= 0 && tracks.Length > 1)
+                for (int i = 0; i < tracks.Length; i++)
+                {
+                    int current;
+                    bool isDefault = tracks[i].disposition != null && tracks[i].disposition.TryGetValue("default", out current) && current != 0;
+                    if (isDefault != (i == english)) edits.AddRange(new[] { "-disposition:a:" + i.ToString(CultureInfo.InvariantCulture),
+                        i == english ? "+default" : "-default" });
+                }
+            if (edits.Count > 0)
+            {
+                string staging = Path.Combine(Path.GetDirectoryName(path), ".cyd-" + Guid.NewGuid().ToString("N") + ".tmp");
+                try
+                {
+                    var args = new List<string> { "-nostdin", "-v", "error", "-n", "-i", path, "-map", "0", "-c", "copy" };
+                    args.AddRange(edits);
+                    if (mp4) args.AddRange(new[] { "-movflags", "+faststart" });
+                    args.AddRange(new[] { "-f", mp4 ? "mp4" : "matroska", staging });
+                    var result = CaptionWorker.RunProcess(PlatformTools.Find(tools, "ffmpeg"), args, tools, token, null);
+                    var converted = result.ExitCode == 0 ? ProbeAudio(tools, staging, token) : null;
+                    if (converted == null || !converted.Select(track => track.Language).SequenceEqual(languages) ||
+                        (mp4 && converted.Any(track => track.codec_name != "aac")))
+                        return "Video saved. Could not finish preparing the requested audio tracks for playback.";
+                    token.ThrowIfCancellationRequested();
+                    File.Replace(staging, path, null);
+                    tracks = converted;
+                }
+                finally { if (File.Exists(staging)) File.Delete(staging); }
+            }
+            if (!tracks.Any(track => track.Language == "eng")) return "No audio track labeled English was found in the saved video.";
+            return tracks.Length == 1 ? "YouTube English audio saved." : "YouTube English audio and another source audio track saved.";
         }
 
         internal static string FindNode(string toolsDirectory)
@@ -278,7 +492,7 @@ namespace CustomYouTubeDownloader
         }
 
         private static void ReadOutput(ConcurrentQueue<string> lines, Queue<string> errors,
-            Action<DownloadProgress> progress, ref string filepath)
+            Action<DownloadProgress> progress, ref string filepath, ref string trackSelection)
         {
             string line;
             while (lines.TryDequeue(out line))
@@ -286,6 +500,10 @@ namespace CustomYouTubeDownloader
                 if (line.StartsWith(FileMarker, StringComparison.Ordinal))
                 {
                     filepath = line.Substring(FileMarker.Length);
+                }
+                else if (line.StartsWith(TracksMarker, StringComparison.Ordinal))
+                {
+                    trackSelection = line.Substring(TracksMarker.Length);
                 }
                 else if (line.StartsWith(ProgressMarker, StringComparison.Ordinal))
                 {

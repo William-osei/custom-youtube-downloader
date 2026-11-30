@@ -17,6 +17,8 @@ try {
         (Join-Path $PSScriptRoot 'README.md')
         (Join-Path $PSScriptRoot 'setup-engines.ps1')
         (Join-Path $PSScriptRoot 'setup-translation.ps1')
+        (Join-Path $PSScriptRoot 'packaging\setup-voices.py')
+        (Join-Path $PSScriptRoot 'packaging\character-voices.py')
     )
     Compress-Archive -LiteralPath $files -DestinationPath $staging
     Move-Item -LiteralPath $staging -Destination $archive -Force

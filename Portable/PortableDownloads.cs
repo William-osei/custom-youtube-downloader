@@ -58,7 +58,9 @@ internal sealed class PortableDownloads
                 Title = title ?? url, Root = root, RequestedCategory = category, RequestedSeries = series,
                 Destination = destination, PlaylistPosition = position, StartedUtc = DateTime.UtcNow,
                 MaxHeight = new[] { 0, 2160, 1440, 1080, 720 }[settings.Quality], CompatibleMp4 = settings.Format == 1,
-                Captions = (CaptionMode)settings.Captions, EnglishAudio = settings.EnglishAudio, AudioStyle = settings.AudioStyle
+                Captions = (CaptionMode)settings.Captions, EnglishAudio = settings.EnglishAudio, AudioStyle = settings.AudioStyle,
+                IncludeSourceEnglishAudio = settings.IncludeSourceEnglishAudio, EnglishAudioOnly = settings.EnglishAudioOnly,
+                PreferChineseAudio = settings.PreferChineseAudio
             };
         }
         foreach (var link in links)
@@ -87,6 +89,7 @@ internal sealed class PortableDownloads
     internal async Task<string> RunAsync(IList<DownloadHistoryEntry> entries, int limit, IProgress<string> progress,
         CancellationToken token)
     {
+        string subtitleWarning = null;
         Action<DownloadProgress> Updates(DownloadHistoryEntry item)
         {
             string title = item.Title == item.Url ? item.Url.Substring(item.Url.Length - 11) : item.Title;
@@ -120,12 +123,15 @@ internal sealed class PortableDownloads
                 if (!reuse)
                 {
                     var result = await DownloadWorker.RunAsync(tools, item.Url, directory, item.MaxHeight,
-                        item.CompatibleMp4, Updates(item), token, item.PlaylistPosition);
+                        item.CompatibleMp4, Updates(item), token, item.PlaylistPosition, item.IncludeSourceEnglishAudio,
+                        item.EnglishAudioOnly, item.PreferChineseAudio);
                     item.FilePath = result.FilePath;
+                    item.SourceAudioNote = result.SourceAudioNote;
                 }
                 if (item.Title == item.Url) item.Title = Path.GetFileNameWithoutExtension(item.FilePath);
                 item.State = item.EnglishAudio ? HistoryState.Running : HistoryState.Completed;
                 item.Note = item.EnglishAudio ? "Original saved. English audio pending." : "Video saved.";
+                if (!string.IsNullOrEmpty(item.SourceAudioNote)) item.Note += " " + item.SourceAudioNote;
                 return item.EnglishAudio || item.Captions != CaptionMode.None;
             }
             catch (OperationCanceledException) { Interrupted(item); throw; }
@@ -139,20 +145,25 @@ internal sealed class PortableDownloads
             {
                 token.ThrowIfCancellationRequested();
                 string subtitleNote = null;
+                bool subtitleIssue = false;
                 if (item.Captions != CaptionMode.None)
                 {
                     try
                     {
-                        var captions = await CaptionWorker.RunAsync(tools, item.Url, item.FilePath, item.Captions, Updates(item), token);
-                        if (captions.MissingRequested) subtitleNote = captions.Message;
+                        var captions = await CaptionWorker.RunAsync(tools, item.Url, item.FilePath, item.Captions, Updates(item), token, saveForPlayback: true);
+                        subtitleNote = captions.Message;
+                        subtitleIssue = captions.MissingRequested;
                     }
                     catch (OperationCanceledException) { throw; }
-                    catch (Exception ex) { subtitleNote = ex.Message; }
+                    catch (Exception ex) { subtitleNote = ex.Message; subtitleIssue = true; }
                 }
                 if (item.EnglishAudio)
                     item.FilePath = await EnglishDubWorker.RunAsync(tools, item.Url, item.FilePath, item.AudioStyle, Updates(item), token);
                 item.State = HistoryState.Completed;
-                item.Note = subtitleNote == null ? "Ready to watch." : "Video saved. " + subtitleNote;
+                if (subtitleIssue) subtitleWarning = subtitleNote;
+                item.Note = (subtitleIssue ? "Video saved. " : "Ready to watch. ") + subtitleNote;
+                item.Note = item.Note.TrimEnd();
+                if (!string.IsNullOrEmpty(item.SourceAudioNote)) item.Note = item.Note.TrimEnd() + " " + item.SourceAudioNote;
             }
             catch (OperationCanceledException) { Interrupted(item); throw; }
             catch (Exception ex) { item.State = HistoryState.AudioPending; item.Note = "Original saved. " + ex.Message; }
@@ -161,8 +172,11 @@ internal sealed class PortableDownloads
         await DownloadBatchRunner.RunAsync(entries.Select(e => e.Url).ToList(), limit, Transfer, Finish, token);
         int finished = entries.Count(e => e.State == HistoryState.Completed || e.State == HistoryState.AudioPending);
         var notes = new List<string> { finished == 1 ? "1 video saved." : finished + " videos saved." };
-        var issue = entries.FirstOrDefault(e => e.State != HistoryState.Completed || e.Note.StartsWith("Video saved. ", StringComparison.Ordinal));
-        if (issue != null) notes.Add(issue.Note + " See History for details.");
+        var issue = entries.FirstOrDefault(e => e.State != HistoryState.Completed);
+        if (issue != null || subtitleWarning != null)
+            notes.Add((issue == null ? subtitleWarning : issue.Note) + " See History for details.");
+        if (entries.Count == 1 && !string.IsNullOrEmpty(entries[0].SourceAudioNote))
+            notes.Add(entries[0].SourceAudioNote);
         return string.Join(" ", notes);
     }
 }

@@ -45,17 +45,29 @@ namespace CustomYouTubeDownloader
             queue.Controls.Add(parallelDownloads, 1, 0);
             source.Controls.Add(queue, 0, 2);
 
-            var video = DownloadSettingsCard("Video settings");
-            AddDownloadField(video, "Quality", quality, 1);
-            AddDownloadField(video, "Format", format, 3);
-            AddDownloadField(video, "Subtitles", captions, 5);
-            video.RowStyles.Insert(7, new RowStyle(SizeType.Absolute, 28));
-            video.Controls.Add(englishAudio, 0, 7);
-            video.RowStyles.Insert(8, new RowStyle(SizeType.Absolute, 33));
-            video.Controls.Add(CreateStyleRow(audioStyle), 0, 8);
-            video.Controls.Add(hint, 0, 9);
+            var tracks = DownloadSettingsCard("Audio & subtitles", 35, 35, 21, 33, 21, 33, 28, 34);
+            englishTracksPreset.Anchor = AnchorStyles.Left;
+            castPreset.Anchor = AnchorStyles.Left;
+            tracks.Controls.Add(englishTracksPreset, 0, 1);
+            tracks.Controls.Add(castPreset, 0, 2);
+            AddDownloadField(tracks, "Subtitles", captions, 3);
+            AddDownloadField(tracks, "Source audio", sourceAudio, 5);
+            tracks.Controls.Add(englishAudio, 0, 7);
+            tracks.Controls.Add(CreateStyleRow(audioStyle), 0, 8);
+            tracks.Controls.Add(hint, 0, 9);
 
-            var storage = DownloadSettingsCard("Folders");
+            var storage = DownloadSettingsCard("Video & folders", 54, 21, 33, 21, 33, 21, 33);
+            var fileOptions = Grid(2, Padding.Empty);
+            fileOptions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 59));
+            fileOptions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 41));
+            fileOptions.RowStyles.Add(new RowStyle(SizeType.Absolute, 21));
+            fileOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            fileOptions.Controls.Add(CreateLabel("Quality", StudioTheme.Ink), 0, 0);
+            fileOptions.Controls.Add(CreateLabel("Format", StudioTheme.Ink), 1, 0);
+            quality.Margin = new Padding(0, 0, 8, 0);
+            fileOptions.Controls.Add(quality, 0, 1);
+            fileOptions.Controls.Add(format, 1, 1);
+            storage.Controls.Add(fileOptions, 0, 1);
             var destination = Grid(2, Padding.Empty);
             destination.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             destination.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -63,10 +75,10 @@ namespace CustomYouTubeDownloader
             browse.Anchor = AnchorStyles.Right | AnchorStyles.Top;
             browse.Margin = new Padding(6, 0, 0, 0);
             destination.Controls.Add(browse, 1, 0);
-            AddDownloadField(storage, "Download folder", destination, 1);
-            AddDownloadField(storage, "Category", DownloadInput(category), 3);
-            AddDownloadField(storage, "Series", DownloadInput(series), 5);
-            storage.Controls.Add(CreateLabel("Leave either field blank to group automatically.", StudioTheme.Muted), 0, 7);
+            AddDownloadField(storage, "Download folder", destination, 2);
+            AddDownloadField(storage, "Category", DownloadInput(category), 4);
+            AddDownloadField(storage, "Series", DownloadInput(series), 6);
+            storage.Controls.Add(CreateLabel("Leave category or series blank to group automatically.", StudioTheme.Muted), 0, 8);
 
             var actions = Grid(2, Padding.Empty);
             actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -79,7 +91,7 @@ namespace CustomYouTubeDownloader
             openFolder.TabIndex = 0;
             play.TabIndex = 1;
             actions.Controls.Add(secondaryActions, 1, 0);
-            return new DownloadLayout(source, video, storage, actions);
+            return new DownloadLayout(source, tracks, storage, actions);
         }
 
         private void PasteDownloadLinks()
@@ -113,10 +125,11 @@ namespace CustomYouTubeDownloader
             return heading;
         }
 
-        private static DownloadCard DownloadSettingsCard(string title)
+        private static DownloadCard DownloadSettingsCard(string title, params int[] fieldRows)
         {
             var card = new DownloadCard();
-            foreach (int height in new[] { 29, 21, 33, 21, 33, 21, 33 })
+            card.RowStyles.Add(new RowStyle(SizeType.Absolute, 29));
+            foreach (int height in fieldRows)
                 card.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
             card.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             card.Controls.Add(DownloadHeading(title), 0, 0);
@@ -229,8 +242,8 @@ namespace CustomYouTubeDownloader
                 int width = ClientSize.Width;
                 bool stacked = width < Pixels(566);
                 int gap = Pixels(10);
-                int videoHeight = Pixels(308);
-                int storageHeight = stacked ? Pixels(247) : videoHeight;
+                int videoHeight = Pixels(346);
+                int storageHeight = Pixels(308);
                 int actionHeight = Math.Max(Pixels(38), actions.Controls[0].GetPreferredSize(Size.Empty).Height);
                 int fixedHeight = videoHeight + (stacked ? storageHeight + gap : 0) + gap * 2 + actionHeight;
                 var minimum = new Size(Pixels(342), fixedHeight + Pixels(133));
@@ -246,7 +259,7 @@ namespace CustomYouTubeDownloader
                 video.SetBounds(0, top, leftWidth, videoHeight);
                 storage.SetBounds(stacked ? 0 : leftWidth + gap, stacked ? top + videoHeight + gap : top,
                     stacked ? width : width - leftWidth - gap, storageHeight);
-                actions.SetBounds(0, storage.Bottom + gap, width, actionHeight);
+                actions.SetBounds(0, Math.Max(video.Bottom, storage.Bottom) + gap, width, actionHeight);
             }
         }
     }
